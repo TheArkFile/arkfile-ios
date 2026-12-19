@@ -40,7 +40,7 @@ enum ArkFileContentDisplayGroup: String, CaseIterable, Identifiable, Hashable, S
         case .travel:
             ArkFileLocalContentCategoryKey.travel.displayName
         case .streetMaps:
-            "Regional Street Maps"
+            "Offline Maps"
         case .booksDocuments:
             ArkFileLocalContentCategoryKey.booksDocuments.displayName
         case .educationalTextbooks:
@@ -86,8 +86,7 @@ enum ArkFileContentDisplayGroup: String, CaseIterable, Identifiable, Hashable, S
         for item: ArkFileLibraryContentItem,
         educationalTextbookKeys: Set<String>
     ) -> ArkFileContentDisplayGroup {
-        if item.type == .map,
-           item.subcategory == streetMapSubcategory {
+        if item.type == .map {
             return .streetMaps
         }
         if item.category == .booksDocuments,
@@ -98,8 +97,7 @@ enum ArkFileContentDisplayGroup: String, CaseIterable, Identifiable, Hashable, S
     }
 
     static func group(for item: ArkFileContentCatalogItem) -> ArkFileContentDisplayGroup {
-        if item.type == .map,
-           item.subcategory == streetMapSubcategory {
+        if item.type == .map {
             return .streetMaps
         }
         if item.category == .booksDocuments,
@@ -360,8 +358,9 @@ struct ArkFileHomePackCardMetrics: Equatable, Sendable {
         }
         let installedTitles = managedItems.filter { $0.isInstalled && $0.type != .map }
         let streetMaps = managedItems.filter { item in
-            item.type == .map
-                && item.subcategory == ArkFileContentDisplayGroup.streetMapSubcategory
+            // This count is specifically for optional street regions. The
+            // North America foundation appears under Offline Maps separately.
+            item.type == .map && ArkFileMapRegionIndex.regionID(relativePath: item.relativePath) != nil
         }
         return ArkFileHomePackCardMetrics(
             installedEssentialsTitleCount: installedTitles.filter { $0.requiredTier == .lite }.count,
@@ -454,7 +453,9 @@ struct ArkFileCompleteOwnershipMetrics: Equatable, Sendable {
         let installedKeys = Set(libraryItems.filter(\.isInstalled).map(\.id))
         let completeItems = catalog.allItems.filter { $0.isAvailable(in: .complete) }
         let titleItems = completeItems.filter { $0.type != .map }
-        let mapItems = completeItems.filter { $0.type == .map }
+        let mapItems = completeItems.filter {
+            $0.type == .map && ArkFileMapRegionIndex.regionID(relativePath: $0.normalizedRelativePath) != nil
+        }
 
         var titleSlots: [String: [ArkFileContentCatalogItem]] = [:]
         for item in titleItems {
@@ -648,7 +649,7 @@ struct ArkFileContentDisplayLibrarySection: Identifiable, Hashable, Sendable {
         }
     }
 
-    /// Regional map archives are managed from Downloads and from the map's
+    /// Shared and regional map archives are managed from Downloads and from the map's
     /// zoom-aware prompt. They are intentionally omitted from the browseable
     /// home library because a PMTiles archive is not directly readable there.
     static func mainLibrarySections(

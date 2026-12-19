@@ -1,7 +1,7 @@
 {
   "formatVersion": 1,
-  "baselineReleaseID": "library-2026-09-baseline-r2",
-  "baselineReleaseSHA256": "bf5c550b554477e07e8982194cc994d8ee604def9c53a9bb71c59df90ede7cf5",
+  "baselineReleaseID": "library-2026-12-safety-guides",
+  "baselineReleaseSHA256": "66d8e72b7f73d9c76a4e4322ce2b948ef6260a671538b4cd39100891f1a63691",
   "entries": [
     {
       "legacyRelativePath": "general/encyclopedias/Simple Wikipedia.zim",

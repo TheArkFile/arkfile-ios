@@ -69,8 +69,10 @@ enum ArkFilePackPurchaseCopy {
         let title = switch role {
         case .lite:
             "Buy \(ArkFileContentPackDisplayName.libraryName(for: .lite))"
-        case .complete, .completeUpgrade:
+        case .complete:
             "Buy \(ArkFileContentPackDisplayName.libraryName(for: .complete))"
+        case .completeUpgrade:
+            "Upgrade to \(ArkFileContentPackDisplayName.libraryName(for: .complete))"
         }
         return pricedAction(title, displayPrice: displayPrice)
     }
@@ -82,7 +84,7 @@ enum ArkFilePackPurchaseCopy {
         displayPrice: String
     ) -> String {
         role == .completeUpgrade
-            ? "Your one-time upgrade price: \(displayPrice)"
+            ? "\(displayPrice) one-time upgrade"
             : "\(displayPrice) one-time"
     }
 
@@ -151,6 +153,15 @@ enum ArkFilePackStorefrontName {
 }
 
 enum ArkFilePackComparisonLayout {
+    /// The signed catalog also contains the shared North America map.
+    /// Only count separately selectable street regions in the Full offer.
+    static func regionalMapCount(in catalog: ArkFileContentCatalog) -> Int {
+        Set(catalog.allItems.compactMap { item -> String? in
+            guard item.type == .map, item.isAvailable(in: .complete) else { return nil }
+            return ArkFileMapRegionIndex.regionID(relativePath: item.normalizedRelativePath)
+        }).count
+    }
+
     static func orderedTiers(
         initialTier: ArkFileContentTier?,
         hasEssentialsAccess: Bool,
@@ -185,16 +196,32 @@ enum ArkFilePackComparisonFocus: Equatable {
         return "Choose your library"
     }
 
-    var subtitle: String {
-        let essentials = ArkFileContentPackDisplayName.libraryName(for: .lite)
-        let full = ArkFileContentPackDisplayName.libraryName(for: .complete)
-        return switch self {
+    /// A focused tier by itself can simply be a request to compare prices.
+    /// Only a specific item (or a regional map) rules out a purchase.
+    struct RequestedContent: Equatable {
+        let inclusion: String
+        let essentialsExclusion: String?
+    }
+
+    func requestedContent(title: String?) -> RequestedContent? {
+        let name = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        switch self {
         case .mapRegion:
-            "Regional maps are included with \(full), along with everything in \(essentials)."
-        case .tier(.lite):
-            "One-time purchase. You can upgrade to \(full) later."
+            return RequestedContent(
+                inclusion: name.isEmpty
+                    ? "Regional maps are included with Full Library, along with everything in Essentials Library."
+                    : "Only Full Library includes the “\(name)” regional map.",
+                essentialsExclusion: "Regional street maps require Full Library."
+            )
+        case .tier(.lite) where !name.isEmpty:
+            return RequestedContent(inclusion: "Both libraries include “\(name)”.", essentialsExclusion: nil)
+        case .tier(.complete) where !name.isEmpty:
+            return RequestedContent(
+                inclusion: "Only Full Library includes “\(name)”.",
+                essentialsExclusion: "Essentials does not include this title."
+            )
         case .general, .tier:
-            "One-time purchase. \(full) includes everything in \(essentials)."
+            return nil
         }
     }
 }
@@ -219,12 +246,28 @@ enum ArkFilePurchasePresentation {
         action: ArkFilePackComparisonAction,
         hasLocalizedPrice: Bool,
         blocksForAppleAccountCheck: Bool,
-        isUpgradeEligibilityResolved: Bool = true
+        isUpgradeEligibilityResolved: Bool = true,
+        isPurchasePending: Bool = false
     ) -> Bool {
         guard case .purchase = action else { return false }
-        return !hasLocalizedPrice
+        return isPurchasePending
+            || !hasLocalizedPrice
             || blocksForAppleAccountCheck
             || !isUpgradeEligibilityResolved
+    }
+
+    /// The store retains its last snapshot through retries. A failed or
+    /// in-flight request must not put a stale price on a live purchase button.
+    static func currentOffer(
+        for role: ArkFileStoreKitProductRole,
+        state: ArkFileStoreKitMerchandisingState
+    ) -> ArkFileStoreKitProductMetadata? {
+        switch state {
+        case .loaded(let snapshot), .partial(let snapshot, _):
+            snapshot.offer(for: role)
+        case .idle, .loading, .failed:
+            nil
+        }
     }
 }
 
@@ -380,16 +423,24 @@ struct ArkFilePackComparisonView: View {
     let manageDownloads: () -> Void
     let restorePurchases: () -> Void
     var focus: ArkFilePackComparisonFocus = .general
+    var targetTitle: String? = nil
+    var isPurchasePending: Bool = false
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject private var merchandisingStore = ArkFileStoreKitMerchandisingStore.shared
     @ObservedObject private var purchaseManager = ArkFileLitePurchaseManager.shared
     @StateObject private var redemption = ArkFileOfferCodeRedemptionCoordinator()
+    @State private var availableBytes: Int64?
     @State private var hasCurrentEssentialsProof = false
     @State private var didResolveUpgradeEligibility = false
     @State private var upgradeEligibilityGeneration = 0
 
-    private var metrics: ArkFilePackCatalogMetrics? {
-        catalog.map(ArkFilePackCatalogMetrics.make(catalog:))
+    private var requestedContent: ArkFilePackComparisonFocus.RequestedContent? {
+        focus.requestedContent(title: targetTitle)
+    }
+
+    private var isProcessing: Bool {
+        isBusy || redemption.isRefreshing || redemption.isPresented
     }
 
     private var blocksForAppleAccountCheck: Bool {
@@ -403,10 +454,20 @@ struct ArkFilePackComparisonView: View {
     }
 
     private var comparisonSubtitle: String {
-        if hasEssentialsAccess && !hasCompleteAccess && hasResolvedCurrentStoreKitProof && hasCurrentEssentialsStoreKitProof {
-            return "You already own Essentials Library."
+        if isPurchasePending {
+            return "Apple is waiting for approval. You don’t need to buy again."
         }
-        return focus.subtitle
+        if hasCompleteAccess {
+            return hasResolvedCurrentStoreKitProof && hasCurrentCompleteStoreKitProof
+                ? "You own Full Library. Choose which titles and maps to keep offline."
+                : "Your downloads stay available while you confirm your purchase with Apple."
+        }
+        if hasEssentialsAccess {
+            return hasResolvedCurrentStoreKitProof && hasCurrentEssentialsStoreKitProof
+                ? "You own Essentials Library. A one-time upgrade keeps your downloads."
+                : "Confirm Essentials Library with Apple to see your upgrade price."
+        }
+        return "Pay once through Apple. Choose what to download and read it offline."
     }
 
     private var effectiveCurrentEssentialsProof: Bool {
@@ -447,23 +508,25 @@ struct ArkFilePackComparisonView: View {
     }
 
     var body: some View {
+        let metrics = catalog.map(ArkFilePackCatalogMetrics.make(catalog:))
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(focus.title(hasEssentialsAccess: hasEssentialsAccess, hasCompleteAccess: hasCompleteAccess))
-                        .font(.title2.bold())
-                        .foregroundStyle(Color.arkTextPrimary)
-                    Text(comparisonSubtitle)
-                        .font(.subheadline)
-                        .foregroundStyle(Color.arkTextMuted)
-                        .fixedSize(horizontal: false, vertical: true)
+                comparisonHeader
+                if !blocksForAppleAccountCheck && !isPurchasePending {
+                    restoreButton
+                        .font(.body.weight(.semibold))
+                        .disabled(isProcessing)
                 }
 
-                if blocksForAppleAccountCheck {
+                if blocksForAppleAccountCheck && !isPurchasePending {
                     ArkFileApplePurchaseCheckingView(
-                        isBusy: isBusy,
+                        isBusy: isProcessing,
                         checkAppleAccount: restorePurchases
                     )
+                }
+
+                if needsPriceRetry {
+                    priceRecovery
                 }
 
                 ForEach(ArkFilePackComparisonLayout.orderedTiers(
@@ -471,56 +534,17 @@ struct ArkFilePackComparisonView: View {
                     hasEssentialsAccess: hasEssentialsAccess,
                     hasCompleteAccess: hasCompleteAccess
                 ), id: \.self) { tier in
-                    if tier == .complete {
-                        completeCard
-                    } else {
-                        essentialsCard
-                    }
+                    packCard(for: tier, metrics: metrics)
                 }
 
-                Text("You choose what to download after purchase. Nothing downloads automatically. Purchases use your Apple Account; no ArkFile account is required.")
-                    .font(.caption)
-                    .foregroundStyle(Color.arkTextMuted)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Button {
-                    redemption.present()
-                } label: {
-                    Label("Redeem Offer Code", systemImage: "gift")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .disabled(isBusy || redemption.isRefreshing || redemption.isPresented)
-                .accessibilityIdentifier("arkfile_pack_redeem_action")
-
-                if let message = redemption.statusMessage {
-                    Text(message)
-                        .font(.caption)
-                        .foregroundStyle(Color.arkTextMuted)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("arkfile_pack_redemption_status")
-                }
-
-                Button {
-                    restorePurchases()
-                } label: {
-                    Label("Restore Purchases", systemImage: "arrow.clockwise.circle")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .disabled(isBusy)
-                .accessibilityIdentifier("arkfile_pack_restore_action")
-
-                Text("Restore Purchases checks this Apple Account and does not download content.")
-                    .font(.caption)
-                    .foregroundStyle(Color.arkTextMuted)
-                    .fixedSize(horizontal: false, vertical: true)
+                purchaseHelp
             }
-            .padding(18)
+            .frame(maxWidth: 620, alignment: .leading)
+            .padding(16)
+            .frame(maxWidth: .infinity)
         }
         .background(Color.arkAppBackground.ignoresSafeArea())
-        .navigationTitle("Libraries")
-        .navigationBarTitleDisplayMode(.inline)
+        .arkHorizonTitle("Libraries")
         .offerCodeRedemption(isPresented: $redemption.isPresented) { result in
             Task { await redemption.sheetCompleted(result) }
         }
@@ -532,6 +556,11 @@ struct ArkFilePackComparisonView: View {
             redemption.observeVerifiedOwnership(snapshot)
         }
         .task { await merchandisingStore.loadForPurchasePresentation() }
+        .task {
+            availableBytes = await Task.detached(priority: .utility) {
+                try? ArkFileContentStoragePreflight.availableCapacityForDownload()
+            }.value
+        }
         .task(id: purchaseManager.ownershipSnapshot) { await refreshUpgradeEligibility() }
         .task(id: redemption.refreshGeneration) {
             if redemption.refreshGeneration > 0 { await refreshUpgradeEligibility() }
@@ -555,450 +584,364 @@ struct ArkFilePackComparisonView: View {
         didResolveUpgradeEligibility = true
     }
 
-    private var essentialsCard: some View {
-        packCard(
-            accessibilityID: "arkfile_pack_essentials_card",
-            priceAccessibilityID: "arkfile_pack_essentials_price",
-            primaryAccessibilityID: "arkfile_pack_essentials_primary_action",
-            title: ArkFileContentPackDisplayName.libraryName(for: .lite),
-            artworkRole: .lite,
-            benefit: "Simple Wikipedia, the USDA home canning guide, and practical preparedness, medical, food and travel references.",
-            price: essentialsPrice,
-            ownership: essentialsOwnershipStatus,
-            isOwned: hasEssentialsAccess,
-            device: "On this device: \(essentialsInstalledCount) \(essentialsInstalledCount == 1 ? "title" : "titles")",
-            scope: essentialsScope,
-            details: [
-                "Preparedness, medical, food, travel, reference, books, and field manuals",
-                "North America map detail and U.S. Critical Places, available to download",
-                "Choose individual titles or select a category after purchase",
-                "Nothing downloads until you confirm your choices",
-                hasCompleteAccess
-                    ? "Unselected titles remain available later"
-                    : essentialsUpgradeDetail
-            ],
-            tint: Color.arkPrimary,
-            labelTint: Color.arkInteractiveForeground,
-            primaryTitle: essentialsPrimaryTitle,
-            primarySystemImage: essentialsPrimarySystemImage,
-            isPrimaryDisabled: ArkFilePurchasePresentation.isPrimaryActionDisabled(
-                action: essentialsAction,
-                hasLocalizedPrice: displayPrice(for: .lite) != nil,
-                blocksForAppleAccountCheck: blocksForAppleAccountCheck
-            ),
-            storefrontNameNotice: essentialsStorefrontNotice,
-            primaryAction: {
-                switch essentialsAction {
-                case .manageDownloads:
-                    manageDownloads()
-                case .restorePurchases, .purchase:
-                    chooseEssentials()
-                }
+    private var comparisonHeader: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(focus.title(hasEssentialsAccess: hasEssentialsAccess, hasCompleteAccess: hasCompleteAccess))
+                .font(.system(.title, design: .serif, weight: .bold))
+                .accessibilityAddTraits(.isHeader)
+            if let request = requestedContent {
+                Text(request.inclusion)
+                    .font(.headline)
+                    .foregroundStyle(Color.arkInteractiveForeground)
+                    .accessibilityIdentifier("arkfile_pack_title_inclusion")
             }
-        )
+            Text(comparisonSubtitle)
+                .font(.subheadline)
+                .foregroundStyle(isPurchasePending ? Color.arkLockedForeground : Color.arkTextMuted)
+                .accessibilityIdentifier("arkfile_pack_ownership_status")
+        }
+        .foregroundStyle(Color.arkTextPrimary)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var completeCard: some View {
-        packCard(
-            accessibilityID: "arkfile_pack_complete_card",
-            priceAccessibilityID: "arkfile_pack_complete_price",
-            primaryAccessibilityID: "arkfile_pack_complete_primary_action",
-            title: ArkFileContentPackDisplayName.libraryName(for: .complete),
-            artworkRole: hasCompleteAccess ? .complete : completePurchaseRole,
-            benefit: "Everything in Essentials Library plus \(ArkFileLibraryBenefits.fullLibraryAdditions).",
-            price: completePrice,
-            ownership: completeOwnershipStatus,
-            isOwned: hasCompleteAccess,
-            device: completeDeviceStatus,
-            scope: completeScope,
-            details: [
-                "Everything in Essentials Library, including Simple Wikipedia and the USDA home canning guide",
-                completeAdditions,
-                "Textbook subjects include algebra, biology, chemistry and physics.",
-                "Choose individual titles, maps, or entire categories after purchase",
-                "Nothing downloads until you confirm your choices",
-                hasEssentialsAccess && effectiveCurrentEssentialsProof
-                    ? "Upgrading keeps Essentials Library and everything already downloaded"
-                    : hasEssentialsAccess
-                        ? "Full Library includes Essentials Library and keeps everything already downloaded"
-                        : "Buy Full Library directly — Essentials Library is included with no separate purchase"
-            ],
-            tint: Color.arkAccentSecondary,
-            labelTint: Color.arkTextPrimary,
-            primaryTitle: completePrimaryTitle,
-            primarySystemImage: completePrimarySystemImage,
-            isPrimaryDisabled: ArkFilePurchasePresentation.isPrimaryActionDisabled(
-                action: completeAction,
-                hasLocalizedPrice: displayPrice(for: completePurchaseRole) != nil,
-                blocksForAppleAccountCheck: blocksForAppleAccountCheck,
-                isUpgradeEligibilityResolved: didResolveUpgradeEligibility
-            ),
-            storefrontNameNotice: completeStorefrontNotice,
-            primaryAction: {
-                switch completeAction {
-                case .manageDownloads:
-                    manageDownloads()
-                case .restorePurchases, .purchase:
-                    chooseComplete(hasCurrentEssentialsProof)
-                }
+    private var purchaseHelp: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if !hasEssentialsAccess && !hasCompleteAccess {
+                Label("Free on this device", systemImage: "checkmark.circle")
+                    .font(.headline).foregroundStyle(Color.arkTextPrimary)
+                Text("Survival Guide, emergency shortcuts, calculators, base map and five sample titles.")
+                    .font(.body).foregroundStyle(Color.arkTextPrimary)
             }
-        )
+            redeemButton
+            .font(.subheadline.weight(.semibold))
+            .buttonStyle(.borderless)
+            .tint(Color.arkInteractiveForeground)
+            .disabled(isProcessing)
+
+            Text("Restore checks your Apple Account without charging you or starting a download.")
+                .foregroundStyle(Color.arkTextMuted)
+
+            if let message = redemption.statusMessage {
+                Text(message)
+                    .foregroundStyle(Color.arkTextPrimary)
+                    .padding(.top, 4)
+                    .accessibilityIdentifier("arkfile_pack_redemption_status")
+            }
+        }
+        .font(.footnote)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func packCard(
-        accessibilityID: String,
-        priceAccessibilityID: String,
-        primaryAccessibilityID: String,
-        title: String,
-        artworkRole: ArkFileStoreKitProductRole,
-        benefit: String,
-        price: String,
-        ownership: String,
-        isOwned: Bool,
-        device: String,
-        scope: String,
-        details: [String],
-        tint: Color,
-        labelTint: Color? = nil,
-        primaryTitle: String,
-        primarySystemImage: String,
-        isPrimaryDisabled: Bool = false,
-        storefrontNameNotice: String? = nil,
-        primaryAction: @escaping () -> Void
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(alignment: .top, spacing: 12) {
-                Image(ArkFilePurchaseArtwork.assetName(for: artworkRole))
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 64, height: 64)
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
-                    .accessibilityHidden(true)
-                // A container-level identifier masks the distinct price and
-                // button identifiers on iOS, so the rendered title anchors the card.
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(title)
-                            .font(.title3.bold())
-                            .foregroundStyle(Color.arkTextPrimary)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .accessibilityIdentifier(accessibilityID)
-                        Spacer(minLength: 0)
-                        Text(price)
-                            .font(.headline)
-                            .foregroundStyle(Color.arkTextPrimary)
-                            .multilineTextAlignment(.trailing)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .accessibilityIdentifier(priceAccessibilityID)
-                    }
+    private var restoreButton: some View {
+        Button(action: restorePurchases) {
+            Label("Restore Purchases", systemImage: "arrow.clockwise.circle")
+                .frame(minHeight: 48)
+        }
+        .accessibilityIdentifier("arkfile_pack_restore_action")
+    }
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(title)
-                            .font(.title3.bold())
-                            .foregroundStyle(Color.arkTextPrimary)
-                            .accessibilityIdentifier(accessibilityID)
-                        Text(price)
-                            .font(.headline)
-                            .foregroundStyle(Color.arkTextPrimary)
+    private var redeemButton: some View {
+        Button(action: redemption.present) {
+            Label("Redeem Offer Code", systemImage: "gift")
+                .frame(minHeight: 44)
+        }
+        .accessibilityIdentifier("arkfile_pack_redeem_action")
+    }
+
+    private var needsPriceRetry: Bool {
+        guard !isPurchasePending, !blocksForAppleAccountCheck else { return false }
+        switch merchandisingStore.state {
+        case .failed, .partial:
+            let missingEssentials = requestedContent?.essentialsExclusion == nil
+                && essentialsAction == .purchase(.lite) && offer(for: .lite) == nil
+            let missingFull = completeAction == .purchase(.complete)
+                && didResolveUpgradeEligibility && offer(for: completePurchaseRole) == nil
+            return missingEssentials || missingFull
+        case .idle, .loading, .loaded:
+            return false
+        }
+    }
+
+    private var priceRecovery: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Some App Store prices are unavailable. Check your connection and try again.")
+                .foregroundStyle(Color.arkTextPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Retry Prices") {
+                Task { await merchandisingStore.retry() }
+            }
+            .fontWeight(.semibold)
+            .frame(minHeight: 44)
+            .tint(Color.arkInteractiveForeground)
+            .disabled(isProcessing)
+            .accessibilityIdentifier("arkfile_pack_retry_prices")
+        }
+        .font(.subheadline)
+        .padding(.horizontal, 14)
+        .padding(.top, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.arkAppSurfaceSecondary, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func packCard(for tier: ArkFileContentTier, metrics: ArkFilePackCatalogMetrics?) -> some View {
+        let full = tier == .complete
+        let id = full ? "arkfile_pack_complete" : "arkfile_pack_essentials"
+        let role: ArkFileStoreKitProductRole = full ? completePurchaseRole : .lite
+        let action = full ? completeAction : essentialsAction
+        let exclusion = full ? nil : requestedContent?.essentialsExclusion
+        let ownsTier = full ? hasCompleteAccess : hasEssentialsAccess
+        let price = offer(for: role)?.displayPrice
+        let disabled = ArkFilePurchasePresentation.isPrimaryActionDisabled(
+            action: action,
+            hasLocalizedPrice: price != nil,
+            blocksForAppleAccountCheck: blocksForAppleAccountCheck,
+            isUpgradeEligibilityResolved: !full || didResolveUpgradeEligibility,
+            isPurchasePending: isPurchasePending
+        )
+        let actionTitle = primaryTitle(action: action, role: role, displayPrice: price)
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                if !dynamicTypeSize.isAccessibilitySize {
+                    Image(ArkFilePurchaseArtwork.assetName(for: full && hasCompleteAccess ? .complete : role))
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 56, height: 56)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .accessibilityHidden(true)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    cardHeading(
+                        title: ArkFileContentPackDisplayName.libraryName(for: tier),
+                        price: priceLine(for: tier, role: role, action: action),
+                        id: id
+                    )
+                    if let metrics, let catalog {
+                        Text(full
+                            ? "\(metrics.complete.titleSlotCount) titles + \(ArkFilePackComparisonLayout.regionalMapCount(in: catalog)) regional maps"
+                            : "\(metrics.essentials.titleSlotCount) titles")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(Color.arkTextMuted)
                             .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityIdentifier(priceAccessibilityID)
                     }
                 }
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                Label(scope, systemImage: "books.vertical")
-                    .font(.caption.weight(.semibold))
-                Text(benefit)
-                    .font(.subheadline)
-                    .fixedSize(horizontal: false, vertical: true)
-                if isOwned || hasLocalPaidContent {
-                    Label(ownership, systemImage: isOwned ? "checkmark.seal.fill" : "lock.open")
-                        .font(.caption)
-                        .accessibilityIdentifier("arkfile_pack_ownership_status")
-                    Label(device, systemImage: "internaldrive")
-                        .font(.caption)
-                        .accessibilityIdentifier("arkfile_pack_device_status")
-                }
-            }
-            .foregroundStyle(Color.arkTextMuted)
-
-            Button(action: primaryAction) {
-                Label(primaryTitle, systemImage: primarySystemImage)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(tint)
-            .disabled(isBusy || redemption.isRefreshing || redemption.isPresented || isPrimaryDisabled)
-            .accessibilityIdentifier(primaryAccessibilityID)
-            .accessibilityLabel(Text(primaryTitle.replacingOccurrences(of: " · ", with: ", ")
-                + (primaryTitle.contains(" · ") ? ", one-time purchase" : "")))
-
-            if let storefrontNameNotice, !isPrimaryDisabled {
-                Text(storefrontNameNotice)
-                    .font(.caption)
+            Text(benefits(tier, metrics: metrics))
+                .font(.body)
+                .foregroundStyle(Color.arkTextPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+            if full { storageChoice(metrics) }
+            if ownsTier || hasLocalPaidContent {
+                Label(deviceStatus(for: tier), systemImage: "internaldrive")
+                    .font(.footnote)
                     .foregroundStyle(Color.arkTextMuted)
+                    .accessibilityIdentifier("arkfile_pack_device_status")
+            }
+
+            if let exclusion {
+                Label(exclusion, systemImage: "lock")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.arkLockedForeground)
                     .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("\(primaryAccessibilityID)_storefront_name")
-            }
-
-            if isPrimaryDisabled && displayPrice(for: artworkRole) == nil && priceLoadNeedsRetry {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Can’t load the App Store price. Connect to the internet and try again.")
-                        .font(.caption)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Button("Retry Prices") {
-                        Task { await merchandisingStore.retry() }
-                    }
-                    .frame(minHeight: 44)
-                    .disabled(isBusy)
-                }
-                .foregroundStyle(Color.arkInteractiveForeground)
-            }
-
-            DisclosureGroup("What’s included") {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(details, id: \.self) { detail in
-                        Label {
-                            Text(detail)
-                                .fixedSize(horizontal: false, vertical: true)
-                        } icon: {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(labelTint ?? tint)
+                    .accessibilityIdentifier("\(id)_exclusion")
+            } else if full || !hasCompleteAccess {
+                Button {
+                    switch action {
+                    case .manageDownloads:
+                        manageDownloads()
+                    case .restorePurchases, .purchase:
+                        if full {
+                            chooseComplete(effectiveCurrentEssentialsProof)
+                        } else {
+                            chooseEssentials()
                         }
-                        .font(.subheadline)
+                    }
+                } label: {
+                    Text(actionTitle)
+                        .font(.headline)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, minHeight: 24)
+                }
+                .controlSize(.large)
+                .buttonStyle(.borderedProminent)
+                .tint(Color.arkPrimary)
+                .disabled(isProcessing || disabled)
+                .accessibilityIdentifier("\(id)_primary_action")
+                .accessibilityLabel(Text(actionTitle.replacingOccurrences(of: " · ", with: ", ")
+                    + (actionTitle.contains(" · ") ? ", one-time purchase" : "")))
+
+                if case .purchase = action, !disabled,
+                   let notice = ArkFilePackStorefrontName.transitionalNotice(
+                       appleDisplayName: offer(for: role)?.displayName,
+                       role: role
+                   ) {
+                    Text(notice)
+                        .font(.footnote)
                         .foregroundStyle(Color.arkTextMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("\(id)_primary_action_storefront_name")
+                }
+            }
+
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(details(for: tier, metrics: metrics), id: \.self) { detail in
+                        Label(detail, systemImage: "checkmark")
+                            .foregroundStyle(Color.arkTextMuted)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .padding(.top, 8)
+                .padding(.vertical, 6)
+            } label: {
+                Text(full ? "More about Full Library" : "More about Essentials")
+                    .fontWeight(.semibold)
+                    .frame(minHeight: 44)
             }
             .font(.subheadline)
             .tint(Color.arkInteractiveForeground)
-            .accessibilityIdentifier("\(accessibilityID)_details")
+            .accessibilityIdentifier("\(id)_card_details")
         }
-        .padding(16)
+        .padding(.horizontal, 16)
+        .padding(.top, 16)
+        .padding(.bottom, 5)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.arkAppSurface)
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(tint.opacity(0.35), lineWidth: 1)
+        .background(Color.arkAppSurface, in: shape)
+        .overlay { shape.stroke(Color.arkAppBorder, lineWidth: 1) }
+    }
+
+    private func cardHeading(title: String, price: String, id: String) -> some View {
+        // Identifiers belong to the visible text. A container ID masks its
+        // price and action in the iOS accessibility tree.
+        let name = Text(title)
+            .font(.system(.title2, design: .serif, weight: .bold))
+            .foregroundStyle(Color.arkTextPrimary)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityIdentifier("\(id)_card")
+        let amount = Text(price)
+            .font(.system(.body, design: .serif, weight: .semibold).monospacedDigit())
+            .foregroundStyle(Color.arkInteractiveForeground)
+            .accessibilityIdentifier("\(id)_price")
+        return VStack(alignment: .leading, spacing: 4) {
+            name
+            amount
         }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var essentialsScope: String {
-        guard let metrics else { return "Essentials Library catalog" }
-        return "\(metrics.essentials.titleSlotCount) titles"
-    }
-
-    private var completeScope: String {
-        guard let metrics else { return "Full Library catalog, including optional regional maps" }
-        return "\(metrics.complete.titleSlotCount) titles + \(metrics.complete.mapCount) regional maps"
-    }
-
-    private var completeDeviceStatus: String {
-        let titles = "\(completeInstalledCount) \(completeInstalledCount == 1 ? "title" : "titles")"
-        let maps = "\(completeInstalledMapCount) regional \(completeInstalledMapCount == 1 ? "map" : "maps")"
-        return "On this device: \(titles) · \(maps)"
-    }
-
-    private var completeAdditions: String {
-        guard let metrics else {
-            return "Adds full Wikipedia choices, \(ArkFileLibraryBenefits.textbookCollection), expanded references, classics, and regional street maps"
-        }
-        return "Adds \(metrics.completeAdditionalTitleSlotCount) title choices and \(metrics.completeOptionalMapCount) optional regional street maps beyond Essentials Library"
-    }
-
-    private var essentialsUpgradeDetail: String {
-        if let upgradePrice = displayPrice(for: .completeUpgrade) {
-            return "Upgrade to Full Library later for \(upgradePrice) one-time"
-        }
-        return "Upgrade to Full Library later at the App Store price shown before purchase"
-    }
-
-    private var essentialsPrice: String {
-        if hasEssentialsAccess {
-            if !hasResolvedCurrentStoreKitProof { return "Checking purchase…" }
-            return hasCurrentEssentialsStoreKitProof ? "Owned" : "Restore purchase"
-        }
-        return price(
-            for: .lite
-        )
-    }
-
-    private var completePrice: String {
-        if hasCompleteAccess {
-            if !hasResolvedCurrentStoreKitProof { return "Checking purchase…" }
-            return hasCurrentCompleteStoreKitProof ? "Owned" : "Restore purchase"
-        }
-        guard didResolveUpgradeEligibility else {
-            return "Loading price…"
-        }
-        if hasEssentialsAccess, !hasCurrentEssentialsProof {
-            return "Restore Essentials Library to see your upgrade price"
-        }
-        return price(for: completePurchaseRole)
-    }
-
-    private var restoreEssentialsToUpgradeTitle: String {
-        "Restore \(ArkFileContentPackDisplayName.libraryName(for: .lite)) to Upgrade"
-    }
-
-    private var completePrimaryTitle: String {
-        switch completeAction {
+    private func primaryTitle(
+        action: ArkFilePackComparisonAction,
+        role: ArkFileStoreKitProductRole,
+        displayPrice: String?
+    ) -> String {
+        switch action {
         case .manageDownloads:
-            return "Manage Full Library Downloads"
+            return requestedContent == nil ? "Open Library" : "Return to selection"
         case .restorePurchases:
-            return hasEssentialsAccess && !hasCompleteAccess
-                ? restoreEssentialsToUpgradeTitle
+            return hasEssentialsAccess && !hasCompleteAccess && role != .lite
+                ? "Restore Essentials Library to Upgrade"
                 : "Restore Purchases"
         case .purchase:
-            break
+            if isPurchasePending { return "Awaiting Approval" }
+            if blocksForAppleAccountCheck { return "Confirm Apple Purchases" }
+            if role != .lite && !didResolveUpgradeEligibility { return "Checking Purchase Options…" }
+            return ArkFilePackPurchaseCopy.purchaseTitle(for: role, displayPrice: displayPrice)
         }
-        guard didResolveUpgradeEligibility else {
-            return "Loading Purchase Options…"
-        }
-        guard hasEssentialsAccess else {
-            return ArkFilePackPurchaseCopy.purchaseTitle(
-                for: .complete,
-                displayPrice: displayPrice(for: .complete)
-            )
-        }
-        return effectiveCurrentEssentialsProof
-            ? ArkFilePackPurchaseCopy.purchaseTitle(
-                for: .completeUpgrade,
-                displayPrice: displayPrice(for: .completeUpgrade)
-            )
-            : restoreEssentialsToUpgradeTitle
     }
 
-    private var essentialsPurchaseTitle: String {
-        ArkFilePackPurchaseCopy.purchaseTitle(
-            for: .lite,
-            displayPrice: displayPrice(for: .lite)
-        )
-    }
-
-    /// Shown only beside a live purchase button, for the exact SKU it buys.
-    private var essentialsStorefrontNotice: String? {
-        guard case .purchase = essentialsAction,
-              !blocksForAppleAccountCheck else { return nil }
-        return ArkFilePackStorefrontName.transitionalNotice(
-            appleDisplayName: offer(for: .lite)?.displayName,
-            role: .lite
-        )
-    }
-
-    private var completeStorefrontNotice: String? {
-        guard case .purchase = completeAction,
-              didResolveUpgradeEligibility,
-              !blocksForAppleAccountCheck,
-              !hasEssentialsAccess || effectiveCurrentEssentialsProof else {
-            // An unverified Essentials owner sees a restore button, not a purchase.
-            return nil
-        }
-        return ArkFilePackStorefrontName.transitionalNotice(
-            appleDisplayName: offer(for: completePurchaseRole)?.displayName,
-            role: completePurchaseRole
-        )
-    }
-
-    private var essentialsPrimaryTitle: String {
-        switch essentialsAction {
+    private func priceLine(
+        for tier: ArkFileContentTier,
+        role: ArkFileStoreKitProductRole,
+        action: ArkFilePackComparisonAction
+    ) -> String {
+        switch action {
         case .manageDownloads:
-            return hasCompleteAccess
-                ? "Manage Downloads"
-                : "Choose Essentials Library Downloads"
+            guard hasResolvedCurrentStoreKitProof else { return "Checking purchase…" }
+            return tier == .lite && hasCurrentCompleteStoreKitProof ? "Included with Full" : "Owned"
         case .restorePurchases:
-            return "Restore Purchases"
+            return "Restore needed"
         case .purchase:
-            return essentialsPurchaseTitle
-        }
-    }
-
-    private var essentialsPrimarySystemImage: String {
-        switch essentialsAction {
-        case .manageDownloads:
-            return "internaldrive"
-        case .restorePurchases:
-            return "arrow.clockwise.circle"
-        case .purchase:
-            return "lock.open"
-        }
-    }
-
-    private var completePrimarySystemImage: String {
-        switch completeAction {
-        case .manageDownloads:
-            return "internaldrive"
-        case .restorePurchases:
-            return "arrow.clockwise.circle"
-        case .purchase:
-            return effectiveCurrentEssentialsProof ? "arrow.up.circle" : "checklist"
-        }
-    }
-
-    private var completeOwnershipStatus: String {
-        if hasCompleteAccess {
-            guard hasResolvedCurrentStoreKitProof else {
-                return "Access: Checking Apple purchases"
+            if blocksForAppleAccountCheck { return "Check Apple Account" }
+            if tier == .complete && !didResolveUpgradeEligibility { return "Loading price…" }
+            if let price = offer(for: role)?.displayPrice {
+                return ArkFilePackPurchaseCopy.priceLine(for: role, displayPrice: price)
             }
-            return hasCurrentCompleteStoreKitProof
-                ? "Access: Owned"
-                : "Access: Available on this device"
+            switch merchandisingStore.state {
+            case .idle, .loading:
+                return "Loading price…"
+            case .loaded, .partial, .failed:
+                return "Price unavailable"
+            }
         }
-        guard hasEssentialsAccess else { return "Access: Not purchased" }
-        guard hasResolvedCurrentStoreKitProof else {
-            return "Access: Checking Apple purchases"
-        }
-        guard didResolveUpgradeEligibility else {
-            return "Access: Checking upgrade eligibility"
-        }
-        return hasCurrentEssentialsProof
-            ? "Access: Essentials Library owned — upgrade available"
-            : "Access: Essentials Library available — restore to upgrade"
-    }
-
-    private var essentialsOwnershipStatus: String {
-        guard hasEssentialsAccess else { return "Access: Not purchased" }
-        guard hasResolvedCurrentStoreKitProof else {
-            return "Access: Checking Apple purchases"
-        }
-        return hasCurrentEssentialsStoreKitProof
-            ? "Access: Owned"
-            : "Access: Available on this device"
-    }
-
-    private func price(for role: ArkFileStoreKitProductRole) -> String {
-        if let value = displayPrice(for: role) {
-            return ArkFilePackPurchaseCopy.priceLine(for: role, displayPrice: value)
-        }
-        switch merchandisingStore.state {
-        case .idle, .loading:
-            return "Loading price…"
-        case .loaded, .partial, .failed:
-            return "Price unavailable"
-        }
-    }
-
-    private func displayPrice(for role: ArkFileStoreKitProductRole) -> String? {
-        offer(for: role)?.displayPrice
     }
 
     private func offer(for role: ArkFileStoreKitProductRole) -> ArkFileStoreKitProductMetadata? {
-        merchandisingStore.state.snapshot?.offer(for: role)
+        ArkFilePurchasePresentation.currentOffer(for: role, state: merchandisingStore.state)
     }
 
-    private var priceLoadNeedsRetry: Bool {
-        switch merchandisingStore.state {
-        case .partial, .failed:
-            true
-        case .idle, .loading, .loaded:
-            false
+    private func benefits(_ tier: ArkFileContentTier, metrics: ArkFilePackCatalogMetrics?) -> String {
+        if tier == .lite {
+            return "First aid, water, food preservation, travel guides and Simple Wikipedia." +
+                (!hasEssentialsAccess && !hasCompleteAccess ? " You can upgrade later." : "")
+        }
+        guard let metrics, let catalog else {
+            return "Everything in Essentials plus \(ArkFileLibraryBenefits.fullLibraryAdditions)."
+        }
+        let textbooks = Set(catalog.allItems
+            .filter { ArkFileContentDisplayGroup.group(for: $0) == .educationalTextbooks }
+            .map(\.normalizedRelativePath)).count
+        let extra = metrics.completeAdditionalTitleSlotCount
+        return "Everything in Essentials plus \(extra) more titles, including full Wikipedia and \(textbooks) textbooks. Street maps are optional."
+    }
+
+    @ViewBuilder private func storageChoice(_ metrics: ArkFilePackCatalogMetrics?) -> some View {
+        if let group = metrics?.completeVariantGroups.first(where: { $0.id == "wikipedia-full" }) {
+            let small = ByteCountFormatter.string(fromByteCount: group.smallestOptionBytes, countStyle: .file)
+            let large = ByteCountFormatter.string(fromByteCount: group.largestOptionBytes, countStyle: .file)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Full Wikipedia is optional. Choose \(small) or \(large), or skip both.")
+                    .font(.subheadline.weight(.medium))
+                if let availableBytes {
+                    let free = ByteCountFormatter.string(fromByteCount: availableBytes, countStyle: .file)
+                    let space = availableBytes < group.smallestOptionBytes
+                        ? "Neither edition fits right now." : availableBytes < group.largestOptionBytes
+                        ? "The larger edition won’t fit right now." : "Downloads need extra working space."
+                    Text("\(free) free on this device. \(space)").font(.subheadline)
+                }
+            }
+            .foregroundStyle(Color.arkTextPrimary)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("arkfile_wikipedia_storage_choice")
         }
     }
 
+    private func deviceStatus(for tier: ArkFileContentTier) -> String {
+        let count = tier == .complete ? completeInstalledCount : essentialsInstalledCount
+        let titles = "\(count) \(count == 1 ? "title" : "titles")"
+        let maps = "\(completeInstalledMapCount) \(completeInstalledMapCount == 1 ? "map" : "maps")"
+        return tier == .complete ? "\(titles) and \(maps) on this device" : "\(titles) on this device"
+    }
+
+    private func details(for tier: ArkFileContentTier, metrics: ArkFilePackCatalogMetrics?) -> [String] {
+        if tier == .lite {
+            let details = [
+                "The USDA home canning guide and practical medical and emergency references.",
+                "North America map detail and U.S. Critical Places are available to download."
+            ]
+            return details
+        }
+
+        var details = [
+            "Textbooks cover subjects including algebra, biology, chemistry and physics.",
+            "Choose individual regions for street maps. Skip any you don’t need."
+        ]
+        if let metrics {
+            details.insert("\(metrics.completeAdditionalTitleSlotCount) more titles than Essentials, including classics and expanded references.", at: 0)
+        }
+        return details
+    }
 }
 #endif

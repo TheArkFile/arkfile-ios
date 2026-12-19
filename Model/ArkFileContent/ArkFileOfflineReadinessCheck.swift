@@ -46,6 +46,17 @@ struct ArkFileOfflineReadinessIssue: Identifiable, Equatable, Sendable {
     let severity: Severity
     let title: String
     let detail: String
+
+    /// Only file-specific failures have a title that can be repaired. Never
+    /// turn an advisory, a path probe or an installation-wide error into a download.
+    var repairPath: String? {
+        guard severity == .failure else { return nil }
+        for prefix in ["checksum-", "missing-", "size-"] where id.hasPrefix(prefix) {
+            let path = String(id.dropFirst(prefix.count))
+            return path.isEmpty ? nil : path
+        }
+        return nil
+    }
 }
 
 struct ArkFileOfflineReadinessResult: Equatable, Sendable {

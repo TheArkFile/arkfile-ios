@@ -28,6 +28,7 @@ struct SearchResults: View {
     @FocusState private var focusedSearchItem: String? // macOS only
 #if os(iOS)
     @ObservedObject private var arkFileLibrary = ArkFileLocalContentLibrary.shared
+    @State private var arkFileCatalog = ArkFileContentReleaseProvider.shared.discoveryCatalog
 #endif
     @FetchRequest(
         sortDescriptors: [NSSortDescriptor(keyPath: \ZimFile.size, ascending: false)],
@@ -72,11 +73,19 @@ struct SearchResults: View {
             }
         }
         .background(Color.background)
+#if os(iOS)
+        // A catalog check can add undownloaded titles without changing any
+        // installed file or the current query. Read only the verified local snapshot.
+        .onAppear { arkFileCatalog = ArkFileContentReleaseProvider.shared.discoveryCatalog }
+        .onReceive(NotificationCenter.default.publisher(for: .arkFileContentReleaseChanged)) { _ in
+            arkFileCatalog = ArkFileContentReleaseProvider.shared.discoveryCatalog
+        }
+#endif
     }
     
 #if os(iOS)
     private var arkFileMatches: ArkFileUnifiedSearchProvider.Matches {
-        ArkFileUnifiedSearchProvider.matches(for: viewModel.searchText)
+        ArkFileUnifiedSearchProvider.matches(for: viewModel.searchText, catalog: arkFileCatalog)
     }
 #endif
 

@@ -40,11 +40,15 @@ final class ArkFileContentReleaseProvider: @unchecked Sendable {
     private var publication: ArkFileContentPublication?
     private var publicationDigest: String?
     private var installed: [String: InstalledRevision] = [:]
+    // Keep unavailable historical editions on disk without trusting them
+    // for discovery or letting them block unrelated titles.
+    private var preservedHistory: [String: InstalledRevision] = [:]
+    private let didReadStore: Bool
     private var errorMessage: String?
     private var discoveryCache: (provider: UInt64, authority: UInt64, catalog: ArkFileContentCatalog)?
 
-    convenience init() {
-        let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    convenience init(storageRoot: URL? = nil) {
+        let root = storageRoot ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("ArkFile/ContentReleases", isDirectory: true)
         let keyURL = Bundle.main.url(forResource: "content-signing-keys", withExtension: "json",
                                      subdirectory: "ArkFileContentRelease")
@@ -88,6 +92,19 @@ final class ArkFileContentReleaseProvider: @unchecked Sendable {
     init(root: URL, keys: [String: Data], bundledCatalog: ArkFileContentCatalog? = nil,
          awaitingBundledBaseline: Bool = false) {
         self.root = root; self.keys = keys; self.catalogValue = bundledCatalog
+        let url = root.appendingPathComponent("installed-revisions.json")
+        installedURL = url
+        do {
+            if FileManager.default.fileExists(atPath: url.path) {
+                let store = try JSONDecoder().decode(InstalledStore.self, from: Data(contentsOf: url))
+                guard store.formatVersion == 1 else { throw ArkFileContentReleaseError.unsupportedSchema }
+                installed = store.revisions
+            }
+            didReadStore = true
+        } catch {
+            didReadStore = false
+            errorMessage = error.localizedDescription
+        }
         // Invalid or temporarily unavailable cache never replaces the bundled
         // baseline or grants authority to an unsigned release.
         do {
@@ -101,21 +118,21 @@ final class ArkFileContentReleaseProvider: @unchecked Sendable {
                 publicationDigest = try ArkFileContentReleaseVerifier.payloadDigest(bytes, keys: keys)
             }
         } catch { errorMessage = error.localizedDescription }
-        do {
-            if FileManager.default.fileExists(atPath: installedURL.path) {
-                let store = try JSONDecoder().decode(InstalledStore.self, from: Data(contentsOf: installedURL))
-                guard store.formatVersion == 1 else { throw ArkFileContentReleaseError.unsupportedSchema }
-                installed = store.revisions
-            }
-        } catch { errorMessage = error.localizedDescription }
         if !awaitingBundledBaseline { validateInstalledReceipts() }
     }
 
     private func validateInstalledReceipts() {
+        let original = installed
+        defer { preservedHistory = original.filter { installed[$0.key] == nil } }
         let migration = (try? migrationEntries()) ?? []
+        // A full library normally shares a single signed envelope. Verify it
+        // once per load, even when all titles now have individual receipts.
+        var releases: [ArkFileContentReleaseBinding: ArkFileVerifiedContentRelease] = [:]
         installed = installed.filter { id, receipt in
-            guard id == receipt.itemID, let verified = try? readRelease(receipt.binding),
+            guard id == receipt.itemID,
+                  let verified = releases[receipt.binding] ?? (try? readRelease(receipt.binding)),
                   let item = verified.release.item(id) else { return false }
+            releases[receipt.binding] = verified
             if item.revisionID == receipt.revisionID,
                item.publicNotice == receipt.publicNotice, item.catalog == receipt.catalog,
                verified.release.files(for: [item.primaryGroupID]) == receipt.files { return true }
@@ -133,24 +150,29 @@ final class ArkFileContentReleaseProvider: @unchecked Sendable {
     /// No new item or changed file can become installed through this operation.
     func refreshInstalledNotices(from baseline: ArkFileVerifiedContentRelease) throws {
         lock.lock(); defer { lock.unlock() }
+        guard installed.values.contains(where: {
+            guard let item = baseline.release.item($0.itemID) else { return false }
+            return $0.publicNotice != item.publicNotice
+        }) else { return }
         let verified = try ArkFileContentReleaseVerifier.verifyRelease(
             baseline.envelope, keys: keys, expected: baseline.binding)
         var next = installed
         for (id, receipt) in installed {
             guard id == receipt.itemID,
+                  let item = verified.release.item(id), item.publicNotice != receipt.publicNotice,
                   let previous = try? readRelease(receipt.binding),
                   let oldItem = previous.release.item(id),
                   oldItem.revisionID == receipt.revisionID,
                   oldItem.catalog == receipt.catalog, oldItem.publicNotice == receipt.publicNotice,
                   previous.release.files(for: [oldItem.primaryGroupID]) == receipt.files,
-                  let item = verified.release.item(id), item.revisionID == receipt.revisionID,
+                  item.revisionID == receipt.revisionID,
                   item.catalog == receipt.catalog,
                   verified.release.files(for: [item.primaryGroupID]) == receipt.files,
                   item.minimumTier == oldItem.minimumTier,
                   item.primaryGroupID == oldItem.primaryGroupID, item.groupIDs == oldItem.groupIDs,
                   item.requiredCapabilities == oldItem.requiredCapabilities, item.availability == oldItem.availability,
-                  verified.release.files(for: Set(item.groupIDs)) == previous.release.files(for: Set(oldItem.groupIDs)),
-                  item.publicNotice != receipt.publicNotice else { continue }
+                  verified.release.files(for: Set(item.groupIDs)) == previous.release.files(for: Set(oldItem.groupIDs))
+            else { continue }
             next[id] = InstalledRevision(itemID: id, revisionID: receipt.revisionID, binding: verified.binding,
                 catalog: receipt.catalog, publicNotice: item.publicNotice,
                 files: receipt.files, legacyPaths: receipt.legacyPaths)
@@ -160,7 +182,7 @@ final class ArkFileContentReleaseProvider: @unchecked Sendable {
         // after their durable write succeeds. A failure retains the old receipt
         // in memory and retries this correction on the next launch.
         try persist(verified.envelope, at: releaseURL(verified.binding))
-        try persist(JSONEncoder().encode(InstalledStore(formatVersion: 1, revisions: next)), at: installedURL)
+        try persist(encodedStore(next), at: installedURL)
         installed = next; changed()
     }
 
@@ -181,12 +203,11 @@ final class ArkFileContentReleaseProvider: @unchecked Sendable {
         if let cached = cachedDiscovery(generation: state.generation, authority: authority) { return cached }
         guard let root = try? ArkFileContentPackInstaller.protectedActiveContentRoot(),
               let commit = ArkFileInstalledContentAccess.currentCommitRecord(at: root) else { return availableCatalog }
-        let entries = Dictionary(commit.payload.entries.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
+        let files = InstalledFiles(commit.payload.entries)
+        let live = liveItemIDs(state.installed, files: files, root: root)
         var rows = Dictionary(availableCatalog.allItems.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        for receipt in state.installed.values where receipt.files.allSatisfy({ file in
-            entries[file.relativePath]?.byteCount == file.sizeBytes && entries[file.relativePath]?.sha256 == file.sha256
-        }) {
-            let tier = receipt.files.contains { entries[$0.relativePath]?.tier == "complete" } ? "complete" : "lite"
+        for receipt in state.installed.values where live.contains(receipt.itemID) {
+            let tier = receipt.files.contains { files.entry(at: $0.relativePath)?.tier == "complete" } ? "complete" : "lite"
             let item = ArkFileContentRelease.Item(itemID: receipt.itemID, revisionID: receipt.revisionID,
                 minimumTier: tier, primaryGroupID: "installed", groupIDs: ["installed"], requiredCapabilities: [],
                 availability: "available", catalog: receipt.catalog, publicNotice: receipt.publicNotice)
@@ -258,11 +279,13 @@ final class ArkFileContentReleaseProvider: @unchecked Sendable {
         }
         let receipt = InstalledRevision(itemID: item.itemID, revisionID: item.revisionID,
             binding: verified.binding, catalog: item.catalog, publicNotice: item.publicNotice,
-            files: files, legacyPaths: legacyPaths)
+            files: files, legacyPaths: legacyPaths.filter {
+                ArkFileContentReleaseVerifier.canonicalPath($0) != ArkFileContentReleaseVerifier.canonicalPath(item.catalog.relativePath)
+            })
         lock.lock(); defer { lock.unlock() }
         var next = installed; next[item.itemID] = receipt
         try persist(verified.envelope, at: releaseURL(verified.binding))
-        try persist(JSONEncoder().encode(InstalledStore(formatVersion: 1, revisions: next)), at: installedURL)
+        try persist(encodedStore(next), at: installedURL)
         installed = next; changed()
     }
 
@@ -295,6 +318,10 @@ final class ArkFileContentReleaseProvider: @unchecked Sendable {
             let legacyRelativePath: String
             let files: [ArkFileContentRelease.File]
             let publicNotice: ArkFileContentPublicNotice?
+            func matches(_ item: ArkFileContentRelease.Item, primary: [ArkFileContentRelease.File]) -> Bool {
+                itemID == item.itemID && revisionID == item.revisionID && files == primary &&
+                    (publicNotice ?? item.publicNotice) == item.publicNotice
+            }
         }
         let formatVersion: Int
         let baselineReleaseID: String
@@ -313,32 +340,65 @@ final class ArkFileContentReleaseProvider: @unchecked Sendable {
         return migration.entries
     }
 
-    /// A bundled explicit mapping can label a known legacy install, but only
-    /// after exact committed identities match. Hashless/unknown/imported files
-    /// remain local legacy content and are never selected for deletion here.
-    func adoptKnownBaselineInstallations() throws {
-        guard let baseline,
-              let root = try? ArkFileContentPackInstaller.protectedActiveContentRoot(),
-              let commit = ArkFileInstalledContentAccess.currentCommitRecord(at: root) else { return }
-        let entries = try migrationEntries()
-        let byID = Dictionary(grouping: entries, by: \.itemID)
-        lock.lock(); defer { lock.unlock() }
-        var next = installed
-        for (id, candidates) in byID where next[id] == nil {
-            guard let item = baseline.release.item(id) else { continue }
-            let matches = candidates.filter { candidate in
-                !candidate.files.isEmpty && candidate.files.allSatisfy { file in
-                    commit.payload.entries.contains { $0.relativePath == file.relativePath
-                        && $0.byteCount == file.sizeBytes && $0.sha256?.lowercased() == file.sha256 }
-                }
-            }
-            guard matches.count == 1, let match = matches.first else { continue }
-            next[id] = InstalledRevision(itemID: id, revisionID: match.revisionID, binding: baseline.binding,
-                catalog: item.catalog, publicNotice: match.publicNotice ?? item.publicNotice,
-                files: match.files, legacyPaths: [match.legacyRelativePath])
+    /// Refreshes are offline. An unavailable edition index must never block
+    /// discovery of files that remain readable under the installation commit.
+    func refreshLocalInstallations() {
+        lock.lock()
+        discoveryCache = nil
+        lock.unlock()
+        do { try adoptKnownBaselineInstallations() }
+        catch {
+            lock.lock()
+            errorMessage = error.localizedDescription
+            lock.unlock()
         }
-        guard next != installed else { return }
-        try persist(JSONEncoder().encode(InstalledStore(formatVersion: 1, revisions: next)), at: installedURL)
+    }
+
+    func verificationCandidates(for id: String) throws -> [Migration.Entry] {
+        guard didReadStore, let baseline, let item = baseline.release.item(id) else { return [] }
+        let primary = baseline.release.files(for: [item.primaryGroupID])
+        return try migrationEntries().filter { $0.matches(item, primary: primary) }
+    }
+
+    private func encodedStore(_ next: [String: InstalledRevision]) throws -> Data {
+        let records = preservedHistory.merging(next) { _, trusted in trusted }
+        return try JSONEncoder().encode(InstalledStore(formatVersion: 1, revisions: records))
+    }
+
+    func adoptKnownBaselineInstallations(writer: ArkFileManagedContentWriterToken? = nil) throws {
+        guard let root = try? ArkFileContentPackInstaller.protectedActiveContentRoot() else { return }
+        try adoptKnownBaselineInstallations(at: root, writer: writer, isReadable: Self.isReadableFile)
+    }
+
+    func adoptKnownBaselineInstallations(at root: URL, writer: ArkFileManagedContentWriterToken? = nil,
+                                         isReadable: (URL) -> Bool) throws {
+        func stable() throws -> Bool {
+            guard !ArkFileContentActivationCoordinator.hasBlockedRecovery,
+                  ArkFileContentActivationCoordinator.isJournalDefinitivelyAbsent(at: root) else { return false }
+            return try ArkFileContentReplacementStore.load(at: root)?.isTerminal != false
+        }
+        // Do not replace an unreadable or incomplete history on a background scan.
+        guard didReadStore, let baseline, try stable(),
+              let commit = ArkFileInstalledContentAccess.currentCommitRecord(at: root),
+              !commit.payload.entries.isEmpty else { return }
+        let state = snapshot
+        let next = Self.reconciledInstallations(
+            baseline: baseline, migrations: try migrationEntries().filter { preservedHistory[$0.itemID] == nil },
+            installed: state.installed,
+            entries: commit.payload.entries, isReadable: { isReadable(root.appendingPathComponent($0)) }
+        )
+        guard next != state.installed else { return }
+        let bytes = try encodedStore(next)
+        guard let reservation = writer ?? ArkFileManagedContentConcurrencyGate.tryBeginWriterReservation() else { return }
+        defer { if writer == nil { reservation.release() } }
+        // Do not race a receipt written by an individual download or an
+        // activation. The next library refresh retries a changed snapshot.
+        lock.lock(); defer { lock.unlock() }
+        guard ArkFileManagedContentConcurrencyGate.isActiveWriterReservation(reservation),
+              generationValue == state.generation, try stable(),
+              ArkFileInstalledContentAccess.currentAuthorityExactlyMatches(commit, at: root) else { return }
+        try persist(baseline.envelope, at: releaseURL(baseline.binding))
+        try persist(bytes, at: installedURL)
         installed = next; changed()
     }
 
@@ -351,7 +411,7 @@ final class ArkFileContentReleaseProvider: @unchecked Sendable {
             keys: keys, expected: binding)
     }
     private var publicationURL: URL { root.appendingPathComponent("publication.json") }
-    private var installedURL: URL { root.appendingPathComponent("installed-revisions.json") }
+    private let installedURL: URL
     private func releaseURL(_ binding: ArkFileContentReleaseBinding) -> URL {
         root.appendingPathComponent("release-\(binding.releaseSHA256).json")
     }

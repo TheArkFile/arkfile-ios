@@ -158,6 +158,7 @@ struct Settings: View {
     @Default(.searchResultSnippetMode) private var searchResultSnippetMode
     @Default(.webViewPageZoom) private var webViewPageZoom
     @ObservedObject private var liteInstaller = ArkFileContentPackInstaller.shared
+    @ObservedObject private var contentUpdates = ArkFileContentUpdateCoordinator.shared
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var colorSchemeStore: UserColorSchemeStore
     @EnvironmentObject private var library: LibraryViewModel
@@ -177,21 +178,13 @@ struct Settings: View {
         Group {
             ScrollViewReader { proxy in
                 List {
-                    Section("Offline Content") {
-                        NavigationLink {
-                            ArkFileContentUpdatesView()
-                        } label: {
-                            Label("Content Updates & Editions", systemImage: "arrow.down.circle")
-                        }
-                        .accessibilityIdentifier("arkfile_settings_content_updates")
-                    }
+                    essentialsSettings
                     if FeatureFlags.hasLibrary {
                         readingSettings
                         if FeatureFlags.hasCatalog {
                             catalogSettings
                         }
                         downloadSettings
-                        essentialsSettings
                         if FeatureFlags.savedWeather {
                             ArkFileSavedWeatherSettingsSection(
                                 openWeather: {
@@ -232,7 +225,7 @@ struct Settings: View {
                         }
                     }
                 } message: {
-                    Text("This removes downloaded ArkFile pack content from this device. Your Apple Account purchases remain yours and can be restored. A title marked “No longer distributed by ArkFile” cannot be downloaded again after removal, so review those titles in Manage Downloads before continuing.")
+                    Text("This removes downloaded ArkFile pack content from this device. Your Apple Account purchases remain yours and can be restored. A title marked “No longer distributed by ArkFile” cannot be downloaded again after removal, so review those titles in Library → Downloads → Manage storage before continuing.")
                 }
                 .alert(
                     "Removal Notice",
@@ -398,6 +391,7 @@ struct Settings: View {
     @ViewBuilder
     var essentialsSettings: some View {
         let showsRemoval = liteInstaller.hasInstalledOrPartialContent || liteInstaller.state.phase.isBusy
+        let operationPending = liteInstaller.isBusy || contentUpdates.isBusy || contentUpdates.canResume
         Section {
             Button {
                 if liteInstaller.restoreOwnedPacks() {
@@ -405,8 +399,15 @@ struct Settings: View {
                 }
             } label: {
                 Label("Restore Purchases", systemImage: "arrow.clockwise.circle")
+                    .frame(minHeight: 48)
             }
-            .disabled(liteInstaller.isBusy)
+            .disabled(operationPending)
+        } header: {
+            Text("Purchases")
+        } footer: {
+            Text("Restore checks the Apple Account that made the purchase. You won’t be charged. You choose what to download.")
+        }
+        Section("Help") {
             Button {
                 UserDefaults.standard.set(
                     false,
@@ -421,19 +422,30 @@ struct Settings: View {
                 }
             } label: {
                 Label("Replay Introduction", systemImage: "sparkles.rectangle.stack")
+                    .frame(minHeight: 48)
             }
+        }
+        Section("Storage") {
+            NavigationLink {
+                // Settings already owns this navigation link. Storage
+                // has no title or collection destinations of its own.
+                ArkFileContentBrowserView(
+                    path: .constant([]),
+                    openItem: { _ in }, openRecent: { _, _ in }, initialPage: .storage, dismissOnOpen: false
+                )
+            } label: {
+                Label("Manage storage", systemImage: "internaldrive")
+                    .frame(minHeight: 48)
+            }
+            .accessibilityIdentifier("arkfile_settings_downloads")
             if showsRemoval {
                 Button(role: .destructive) {
                     showEssentialsRemovalWarning = true
                 } label: {
-                    Label("Remove Downloaded Packs from This Device", systemImage: "trash")
+                    Label("Remove all downloads from this device", systemImage: "trash")
                 }
-                .disabled(liteInstaller.isBusy)
+                .disabled(operationPending)
             }
-        } header: {
-            Text("ArkFile Libraries")
-        } footer: {
-            Text("Restore Purchases checks the Apple Account that bought ArkFile Essentials Library or Full Library and will not charge you again. Restoring access never starts a download; ArkFile asks what you want afterward. Removing packs clears only the downloaded offline content from this device.")
         }
     }
 

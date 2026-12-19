@@ -2092,7 +2092,7 @@ final class ArkFileContentPackInstaller: ObservableObject {
             if result.cleanupFailurePaths.isEmpty {
                 removalFailureMessage = nil
             } else {
-                removalFailureMessage = "The title was removed from ArkFile, but some inaccessible file data could not be reclaimed yet. Restart the app and try Manage Downloads again."
+                removalFailureMessage = "The title was removed from ArkFile, but some inaccessible file data could not be reclaimed yet. Restart the app and check Library → Downloads → Manage storage again."
             }
             Task {
                 await LibraryOperations.reValidate()
@@ -3096,7 +3096,7 @@ final class ArkFileContentPackInstaller: ObservableObject {
 
     nonisolated static func safeManifestRejectionMessage(for tier: ArkFileContentTier) -> String {
         let packName = Self.packName(for: tier)
-        return "ArkFile rejected an outdated or unsafe \(packName) content list before downloading anything. Everything already on this device is unchanged. Open Manage Downloads to review the current content."
+        return "ArkFile rejected an outdated or unsafe \(packName) content list before downloading anything. Everything already on this device is unchanged. Open Library to review the current titles."
     }
 
     /// Builds before the content-replacement hardening persisted the raw
@@ -4276,7 +4276,7 @@ final class ArkFileContentPackInstaller: ObservableObject {
         guard !protectedGroups.isEmpty else { return manifest }
         let files = manifest.files.filter { !protectedGroups.contains(ArkFileContentCompatibilityPlanner.groupID(for: $0.normalizedRelativePath)) }
         guard !files.isEmpty else {
-            throw ArkFileContentReleaseError.invalid("These titles use signed content editions. Open Content Updates to review or redownload them.")
+            throw ArkFileContentReleaseError.invalid("Find these titles in Library to review each download separately.")
         }
         return ArkFilePackageManifest(format: manifest.format, tier: manifest.tier, baselineTier: manifest.baselineTier,
             deliveryMode: manifest.deliveryMode, installedBytes: files.reduce(0) { $0 + $1.sizeBytes }, files: files,

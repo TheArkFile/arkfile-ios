@@ -56,6 +56,18 @@ struct ArkFileEssentialsSelectionReviewView: View {
         let summary: String?
     }
 
+    // Deliberately separate from SelectableItem. These rows never participate
+    // in category checkmarks, batch storage totals or the legacy queue.
+    private struct IndividualDownload: Identifiable {
+        let item: ArkFileContentRelease.Item
+        let name: String
+        let sizeBytes: Int64
+        let installedRevision: String?
+
+        var id: String { item.itemID }
+        var isCurrent: Bool { installedRevision == item.revisionID }
+    }
+
     private struct DisplayGroupSection: Identifiable {
         let group: ArkFileContentDisplayGroup
         let items: [SelectableItem]
@@ -71,6 +83,18 @@ struct ArkFileEssentialsSelectionReviewView: View {
     }
 
     @StateObject private var contentLibrary = ArkFileLocalContentLibrary.shared
+    @ObservedObject private var installer = ArkFileContentPackInstaller.shared
+    @ObservedObject private var updates = ArkFileContentUpdateCoordinator.shared
+    @State private var individualDownloads: [IndividualDownload] = []
+    @State private var showsIndividualDownloads = false
+    @State private var individualReview: IndividualDownload?
+    @State private var guideReader: ArkFileContentReaderDestination?
+    @State private var showPausedDownload = false
+    @State private var plans: [ArkFileStarterPackPlan] = []
+    @State private var reviewPack: ArkFileStarterPackPlan?
+    @State private var showIndividualTitles = false
+    @State private var reviewSelectedTitles = false
+    @State private var refreshID = UUID()
     @State private var catalogSelectableItems: [SelectableItem] = []
     @State private var groups: [DisplayGroupSection] = []
     @State private var excludedKeys: Set<String> = []
@@ -107,11 +131,10 @@ struct ArkFileEssentialsSelectionReviewView: View {
     private var visibleGroups: [DisplayGroupSection] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return groups }
+        let related = Set(matchingPacks.flatMap { $0.items.map { $0.relativePath.lowercased() } })
         return groups.compactMap { group in
             let matches = group.items.filter { item in
-                item.name.localizedCaseInsensitiveContains(query)
-                    || item.subcategory.localizedCaseInsensitiveContains(query)
-                    || (item.summary?.localizedCaseInsensitiveContains(query) == true)
+                related.contains(item.id) || self.matches(item, query: query)
             }
             guard !matches.isEmpty else { return nil }
             return DisplayGroupSection(group: group.group, items: matches)
@@ -183,6 +206,10 @@ struct ArkFileEssentialsSelectionReviewView: View {
 
     private var canConfirmSelection: Bool {
         guard !isPreparingDownload else { return false }
+        // A title may still be installing when its review sheet closes.
+        // The pack installer would silently reject a batch at that point.
+        if managementMode, updates.isBusy || updates.canResume || installer.isBusy ||
+            installer.canCancelPausedDownloadRequest || installer.queuedDownloadCount > 0 { return false }
         if itemsToDownload.isEmpty {
             return allowsPurchaseWithoutDownload
         }
@@ -213,78 +240,219 @@ struct ArkFileEssentialsSelectionReviewView: View {
         return ("This device has only \(availableText) free. The selected downloads total \(downloadText) and need about \(requiredText) during installation. Deselect some items or free up space.", true)
     }
 
-    var body: some View {
-        List {
-            if !isSearching {
-                Section {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(reviewIntro)
-                            .font(.subheadline)
-                            .foregroundStyle(Color.arkTextMuted)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Label(
-                            "Use Wi-Fi, plug in your device, and keep ArkFile open for the most reliable download.",
-                            systemImage: "wifi"
-                        )
-                        .font(.caption)
+    private var canBrowsePacks: Bool {
+        #if DEBUG
+        let args = ProcessInfo.processInfo.arguments
+        if managementMode && args.contains("testing") && args.contains("arkfile-ui-test-starter-packs") {
+            return true // UI tests can review titles. Download still requires proof.
+        }
+        #endif
+        return managementMode && (tier == .complete ? installer.hasSavedCompleteAccess
+            : installer.hasSavedLiteAccess || installer.hasSavedCompleteAccess)
+    }
+
+    private var hasPacks: Bool { canBrowsePacks && !plans.isEmpty }
+    private var showsPacks: Bool { hasPacks && !showIndividualTitles && !isSearching }
+    private var matchingPacks: [ArkFileStarterPackPlan] {
+        guard isSearching, hasPacks else { return [] }
+        let matches = ArkFileSituationIndex.matches(searchText)
+        return plans.filter { matches.contains($0.pack) }
+    }
+
+    private var separateSteps: String {
+        let count = itemsToDownload.count
+        let bytes = Self.byteFormatter.string(fromByteCount: bytesToDownload)
+        return count > 0
+            ? "By title keeps your \(count) selected \(count == 1 ? "item" : "items") (\(bytes)) separate. Review that list to download it."
+            : "Each pack has its own list and size. Or choose individual downloads under By title."
+    }
+
+    @ViewBuilder private var customSections: some View {
+        if !isSearching, hasPacks {
+            if !itemsToDownload.isEmpty {
+                Section { downloadDetailsDisclosure }
+            }
+        } else if !isSearching {
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(reviewIntro)
+                        .font(.subheadline)
                         .foregroundStyle(Color.arkTextMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Label(
+                        "Use Wi-Fi, plug in your device, and keep ArkFile open for the most reliable download.",
+                        systemImage: "wifi"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(Color.arkTextMuted)
 
-                    }
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4))
                 }
-
-                Section {
-                    downloadDetailsDisclosure
-                }
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4))
             }
 
-            if tier == .complete, !isSearching || !matchingWikipediaItems.isEmpty {
-                completeChoicesSection
-            }
-
-            if isSearching, visibleGroups.isEmpty, matchingWikipediaItems.isEmpty {
-                ContentUnavailableView.search(text: searchText)
-            }
-
-            ForEach(visibleGroups) { group in
-                Section {
-                    if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || expandedGroupIDs.contains(group.id) {
-                        if tier == .complete {
-                            completeGroupRows(group)
-                        } else {
-                            ForEach(group.items) { item in
-                                itemRow(item)
-                            }
-                        }
-                    }
-                } header: {
-                    categoryHeader(group)
-                }
-                .id("catalog-group-\(group.id)")
+            Section {
+                downloadDetailsDisclosure
             }
         }
+
+        if !matchingIndividualDownloads.isEmpty {
+            individualDownloadsSection
+        }
+
+        if tier == .complete, isSearching ? !matchingWikipediaItems.isEmpty : !hasPacks {
+            completeChoicesSection
+        }
+
+        if isSearching, matchingPacks.isEmpty, visibleGroups.isEmpty, matchingWikipediaItems.isEmpty, matchingIndividualDownloads.isEmpty {
+            ContentUnavailableView.search(text: searchText)
+        }
+
+        ForEach(visibleGroups) { group in
+            Section {
+                if hasPacks && !isSearching { categoryHeader(group) }
+                if isSearching || expandedGroupIDs.contains(group.id) {
+                    if tier == .complete {
+                        completeGroupRows(group)
+                    } else {
+                        ForEach(group.items) { item in
+                            itemRow(item)
+                        }
+                    }
+                }
+            } header: {
+                if !hasPacks || isSearching { categoryHeader(group) }
+            }
+            .id("catalog-group-\(group.id)")
+        }
+        if hasPacks && !isSearching && tier == .complete { completeChoicesSection }
+    }
+
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    @ViewBuilder private var downloadModePicker: some View {
+        let picker = Picker("Choose downloads", selection: $showIndividualTitles) {
+            Text("Starter packs").tag(false)
+            Text("By title").tag(true)
+        }
+        if dynamicTypeSize.isAccessibilitySize {
+            picker.pickerStyle(.menu).labelsHidden().frame(minHeight: 44)
+        } else {
+            picker.pickerStyle(.segmented)
+        }
+    }
+
+    @ViewBuilder private var downloadChoices: some View {
+        if !isSearching && hasPacks {
+            Section {
+                downloadModePicker
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+                    .accessibilityIdentifier("arkfile_download_mode")
+            } footer: {
+                if showsPacks {
+                    Text(separateSteps).font(.subheadline).foregroundStyle(Color.arkTextPrimary)
+                } else if !showsPacks && itemsToDownload.isEmpty {
+                    Text("Open a category or search above. Select titles to see the download size.")
+                }
+            }
+        }
+        if showsPacks {
+            if updates.isBusy || updates.canResume {
+                Button(updates.isBusy ? "View download progress" : "Review paused download") {
+                    showPausedDownload = true
+                }
+            }
+            ArkFileStarterPackChoices(plans: plans) { reviewPack = $0 }
+        } else {
+            if !matchingPacks.isEmpty {
+                Section {
+                    ForEach(matchingPacks) { plan in
+                        Button { reviewPack = plan } label: {
+                            Label(plan.pack.title, systemImage: plan.pack.symbol)
+                                .font(.headline).frame(minHeight: 48)
+                        }
+                        .accessibilityIdentifier("arkfile_starter_pack_\(plan.pack.rawValue)")
+                    }
+                } header: { Text("Matching packs") } footer: { Text(separateSteps).font(.subheadline) }
+            }
+            customSections
+        }
+    }
+
+    var body: some View {
+        List {
+            downloadChoices
+        }
         .listStyle(.insetGrouped)
+        .listSectionSpacing(.compact)
+        .contentMargins(.top, hasPacks ? 8 : nil, for: .scrollContent)
+        .scrollContentBackground(.hidden)
+        .background(Color.arkAppBackground)
         .searchable(
             text: $searchText,
             placement: .navigationBarDrawer(displayMode: .always),
-            prompt: "Search titles"
+            prompt: "Search titles or situations"
         )
-        .navigationTitle(managementMode ? "Add Downloads" : "Review \(packName)")
-        .navigationBarTitleDisplayMode(.inline)
+        .arkHorizonTitle(managementMode ? "Choose Downloads" : "Review \(packName)")
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button("Cancel") {
+                Button(showsPacks ? "Done" : "Cancel") {
                     previewTask?.cancel()
                     onCancel()
                 }
             }
         }
         .safeAreaInset(edge: .bottom) {
-            footer
+            if !showsPacks && (!hasPacks || !itemsToDownload.isEmpty || updates.canResume || updates.isBusy) {
+                footer
+            }
         }
         .onDisappear { previewTask?.cancel() }
+        .onChange(of: updates.generation) { _, _ in
+            if !updates.isBusy { refreshID = UUID() }
+        }
+        .onChange(of: updates.isBusy) { _, busy in
+            if !busy { refreshID = UUID() }
+        }
+        .onChange(of: canBrowsePacks) { _, _ in refreshID = UUID() }
+        .sheet(item: $reviewPack, onDismiss: { refreshID = UUID() }) { plan in
+            ArkFileStarterPackReviewView(plan: plan)
+        }
+        .navigationDestination(item: $guideReader) { destination in
+            ArkFileContentViewer(item: destination.item, initialBookmark: destination.bookmark,
+                openContentItem: { item, bookmark in
+                    guideReader = ArkFileContentReaderDestination(item: item, bookmark: bookmark)
+                }, returnsToPack: true)
+                .id(destination.id)
+        }
+        .sheet(isPresented: $reviewSelectedTitles) { selectedTitlesSheet }
+        .sheet(isPresented: $showPausedDownload, onDismiss: { refreshID = UUID() }) {
+            NavigationStack {
+                ArkFileContentUpdatesView()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { showPausedDownload = false }
+                        }
+                    }
+            }
+        }
+        .sheet(item: $individualReview, onDismiss: { refreshID = UUID() }) { target in
+            NavigationStack {
+                ArkFileContentUpdatesView(
+                    initialTargetRelativePath: target.item.catalog.relativePath,
+                    reviewTargetOnOpen: !target.isCurrent,
+                    repairRequested: target.isCurrent
+                )
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { individualReview = nil }
+                    }
+                }
+            }
+        }
         .onChange(of: excludedKeys) { _, _ in
+            if isSearching && !itemsToDownload.isEmpty { showIndividualTitles = true }
             previewGeneration = UUID()
             previewTask?.cancel()
             isPreparingDownload = false
@@ -310,24 +478,150 @@ struct ArkFileEssentialsSelectionReviewView: View {
         } message: {
             Text(previewError ?? "Please try again when connected.")
         }
-        .task {
-            guard !didLoad else { return }
-            didLoad = true
+        .task(id: refreshID) {
+            // Only management can start transfers inside this sheet. Live
+            // progress elsewhere should never reset an open purchase review.
+            guard !didLoad || managementMode else { return }
             await contentLibrary.refresh()
-            loadCatalog()
+            guard !Task.isCancelled else { return }
+            loadCatalog(preservingSelection: didLoad)
+            didLoad = true
+            loadIndividualDownloads()
+            plans = canBrowsePacks ? ArkFileStarterPackPlan.currentPlans() : []
             availableBytes = await Task.detached(priority: .utility) {
                 try? ArkFileContentStoragePreflight.availableCapacityForDownload()
             }.value ?? nil
         }
     }
 
+    private var matchingIndividualDownloads: [IndividualDownload] {
+        guard canBrowsePacks else { return [] }
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return individualDownloads }
+        let ids = Set(matchingPacks.flatMap { $0.items.map(\.id) })
+        return individualDownloads.filter {
+            ids.contains($0.id) || ArkFileLibraryDiscovery.matches(query, in: [
+                $0.name, $0.item.catalog.subcategory, $0.item.catalog.summary ?? ""
+            ].joined(separator: " "))
+        }
+    }
+
+    private var individualDownloadsSection: some View {
+        Section {
+            if isSearching {
+                individualDownloadRows
+            } else {
+                DisclosureGroup(isExpanded: $showsIndividualDownloads) {
+                    individualDownloadRows
+                } label: {
+                    Label("New guides (\(individualDownloads.count))", systemImage: "book.closed")
+                        .foregroundStyle(Color.arkTextPrimary)
+                        .accessibilityIdentifier("arkfile_individual_downloads")
+                }
+                .tint(Color.arkInteractiveForeground)
+            }
+        } footer: {
+            if updates.canResume {
+                Text("Resume or cancel the paused download in Downloads before starting another title.")
+            } else if installer.isBusy {
+                Text("Wait for the current operation to finish before starting another download.")
+            } else if installer.isCheckingApplePurchases {
+                Text("Checking your purchases…")
+            } else if isSearching || showsIndividualDownloads {
+                Text("These guides download one at a time. Their sizes are separate from the By title total.")
+            }
+        }
+        .listRowBackground(Color.arkAppSurface)
+    }
+
+    private var individualDownloadRows: some View {
+        ForEach(matchingIndividualDownloads) { row in
+            let copy = installedGuide(row)
+            let canReview = !isPreparingDownload && !installer.isCheckingApplePurchases
+                && !installer.isBusy && !updates.canResume && !updates.isBusy
+            VStack(alignment: .leading, spacing: 4) {
+                Button {
+                    if let copy {
+                        let saved = ArkFileReadingHistory.shared.availableEntries(in: [copy]).first
+                        guideReader = .init(item: copy, bookmark: saved)
+                    } else {
+                        individualReview = row
+                    }
+                } label: {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(row.name)
+                            .foregroundStyle(Color.arkTextPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if copy != nil {
+                            Label("Open offline", systemImage: "book")
+                        } else if row.isCurrent {
+                            Label("Review repair options", systemImage: "wrench.and.screwdriver")
+                        } else {
+                            let action = row.installedRevision == nil ? "Download" : "Review update"
+                            Text("\(action) · \(Self.byteFormatter.string(fromByteCount: row.sizeBytes))")
+                        }
+                    }
+                    .foregroundStyle(Color.arkInteractiveForeground)
+                    .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(copy == nil && !canReview)
+                .accessibilityIdentifier("arkfile_individual_download_\(row.id)")
+                if copy != nil && !row.isCurrent {
+                    Button("Review update · \(Self.byteFormatter.string(fromByteCount: row.sizeBytes))") {
+                        individualReview = row
+                    }
+                    .buttonStyle(.borderless)
+                    .frame(minHeight: 48)
+                    .disabled(!canReview)
+                }
+            }
+        }
+    }
+
+    private func installedGuide(_ row: IndividualDownload) -> ArkFileLocalContentItem? {
+        guard let revision = row.installedRevision, let receipt = updates.installed[row.id],
+              receipt.revisionID == revision else { return nil }
+        let path = ArkFileContentReleaseVerifier.canonicalPath(receipt.catalog.relativePath)
+        return contentLibrary.allItems.first {
+            $0.type != .zim && $0.type != .map && !$0.isBundledSampleAsset &&
+            ArkFileContentReleaseVerifier.canonicalPath($0.relativePath) == path
+        }
+    }
+
+    private func loadIndividualDownloads() {
+        let provider = ArkFileContentReleaseProvider.shared
+        let snapshot = provider.snapshot
+        guard managementMode, let verified = snapshot.available,
+              let catalog = try? ArkFileContentCatalog.loadBundled(),
+              let migrations = try? provider.migrationEntries() else {
+            individualDownloads = []
+            return
+        }
+        let installed = updates.installedItemIDs()
+        individualDownloads = verified.individualDownloadItems(
+            for: tier, bundledCatalog: catalog, migrations: migrations
+        ).map { item in
+            IndividualDownload(
+                item: item,
+                name: ArkFileContentDisplayName.displayName(for: item.catalog.name, relativePath: item.catalog.relativePath),
+                sizeBytes: verified.release.itemBytes(item),
+                installedRevision: installed.contains(item.id) ? snapshot.installed[item.id]?.revisionID : nil
+            )
+        }
+    }
+
     private var matchingWikipediaItems: [SelectableItem] {
         guard isSearching else { return wikipediaItems }
-        return wikipediaItems.filter {
-            $0.name.localizedCaseInsensitiveContains(searchText)
-                || $0.subcategory.localizedCaseInsensitiveContains(searchText)
-                || ($0.summary?.localizedCaseInsensitiveContains(searchText) == true)
-        }
+        return wikipediaItems.filter { matches($0, query: searchText) }
+    }
+
+    private func matches(_ item: SelectableItem, query: String) -> Bool {
+        ArkFileLibraryDiscovery.matches(query, in: [
+            item.name, item.displayGroup.displayName, item.subcategory,
+            item.summary ?? "", item.variantLabel ?? ""
+        ].joined(separator: " "), mapPath: item.type == .map ? item.id : nil)
     }
 
     private var completeChoicesSection: some View {
@@ -374,7 +668,7 @@ struct ArkFileEssentialsSelectionReviewView: View {
         let options = wikipediaItems.map {
             "\($0.variantLabel ?? $0.name) \(Self.byteFormatter.string(fromByteCount: $0.sizeBytes))"
         }
-        return "None selected. Choose one if wanted: \(options.joined(separator: " or "))."
+        return "None selected. " + options.joined(separator: " or ")
     }
 
     private var regionalMapItems: [SelectableItem] {
@@ -522,6 +816,35 @@ struct ArkFileEssentialsSelectionReviewView: View {
         }
     }
 
+    private func selectionLabel(_ item: SelectableItem, isSelected: Bool) -> some View {
+        let size = Text(Self.byteFormatter.string(fromByteCount: item.sizeBytes))
+            .font(.subheadline.monospacedDigit())
+            .foregroundStyle(Color.arkTextMuted)
+        return HStack(spacing: 12) {
+            Image(systemName: isSelected ? "checkmark.circle.fill" : item.variantGroup == nil ? "circle" : "circle.dashed")
+                .font(.title3)
+                .foregroundStyle(isSelected ? Color.arkInteractiveForeground : Color.arkTextMuted)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.name)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(Color.arkTextPrimary)
+                if !item.isInstalled || item.type == .map {
+                    Text(itemSubtitle(for: item)).font(.subheadline).foregroundStyle(Color.arkTextMuted)
+                }
+                if item.isInstalled {
+                    Text("On this device").font(.subheadline).foregroundStyle(Color.arkInteractiveForeground)
+                }
+                if dynamicTypeSize >= .xxLarge { size }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            if dynamicTypeSize < .xxLarge { size.fixedSize() }
+        }
+        .frame(minHeight: 48)
+        .contentShape(Rectangle())
+    }
+
     @ViewBuilder
     private func itemRow(_ item: SelectableItem) -> some View {
         let isSelected = !excludedKeys.contains(item.id)
@@ -530,28 +853,9 @@ struct ArkFileEssentialsSelectionReviewView: View {
         // confusion. They render as a quiet installed row instead.
         if item.isInstalled {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 12) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(Color.arkPrimaryHover)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item.name)
-                            .font(.subheadline)
-                            .foregroundStyle(Color.arkTextMuted)
-                            .lineLimit(2)
-                        Text("On this device")
-                            .font(.caption2)
-                            .foregroundStyle(Color.arkTextMuted)
-                    }
-                    Spacer(minLength: 8)
-                    Text(Self.byteFormatter.string(fromByteCount: item.sizeBytes))
-                        .font(.caption)
-                        .monospacedDigit()
-                        .foregroundStyle(Color.arkTextMuted)
-                }
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("\(item.name), already on this device")
-                .accessibilityIdentifier(itemAccessibilityIdentifier(for: item))
+                selectionLabel(item, isSelected: true)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier(itemAccessibilityIdentifier(for: item))
                 if let summary = item.summary, !summary.isEmpty {
                     titleSummaryDisclosure(item: item, summary: summary)
                 }
@@ -572,29 +876,10 @@ struct ArkFileEssentialsSelectionReviewView: View {
                     }
                     excludedKeys = enforceExclusiveVariantSelections(excludedKeys)
                 } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: isSelected ? "checkmark.circle.fill" : item.variantGroup == nil ? "circle" : "circle.dashed")
-                            .font(.title3)
-                            .foregroundStyle(isSelected ? Color.arkPrimary : Color.arkTextMuted)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.name)
-                                .font(.subheadline)
-                                .foregroundStyle(Color.arkTextPrimary)
-                                .lineLimit(2)
-                            Text(itemSubtitle(for: item))
-                                .font(.caption2)
-                                .foregroundStyle(Color.arkTextMuted)
-                        }
-                        Spacer(minLength: 8)
-                        Text(Self.byteFormatter.string(fromByteCount: item.sizeBytes))
-                            .font(.caption)
-                            .monospacedDigit()
-                            .foregroundStyle(Color.arkTextMuted)
-                    }
-                    .contentShape(Rectangle())
+                    selectionLabel(item, isSelected: isSelected)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("\(item.name), \(Self.byteFormatter.string(fromByteCount: item.sizeBytes))")
+                .accessibilityLabel("\(item.name), \(itemSubtitle(for: item)), \(Self.byteFormatter.string(fromByteCount: item.sizeBytes))")
                 .accessibilityValue(isSelected ? "Selected" : "Not selected")
                 .accessibilityIdentifier(itemAccessibilityIdentifier(for: item))
 
@@ -676,15 +961,23 @@ struct ArkFileEssentialsSelectionReviewView: View {
                     }
                 } label: {
                     HStack(spacing: 6) {
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.caption.weight(.semibold))
+                        if !isSearching {
+                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                .font(.caption.weight(.semibold))
+                        }
                         Label(group.group.displayName, systemImage: group.group.systemImage)
+                            .font(.system(.subheadline, design: .serif, weight: .bold))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
+                    .foregroundStyle(Color.arkInteractiveForeground)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(isSearching)
                 .accessibilityIdentifier("arkfile_pack_group_\(group.id)")
                 Spacer()
-                if !batchSelectableItems.isEmpty {
+                if !batchSelectableItems.isEmpty && (!hasPacks || isExpanded || isSearching) {
                     Button(allSelected ? "Deselect All" : "Select All") {
                         if allSelected {
                             excludedKeys.formUnion(batchSelectableItems.map(\.id))
@@ -700,16 +993,17 @@ struct ArkFileEssentialsSelectionReviewView: View {
                         excludedKeys = enforceExclusiveVariantSelections(excludedKeys)
                     }
                     .font(.caption)
+                    .frame(minHeight: 40)
                     .buttonStyle(.borderless)
                     .accessibilityIdentifier("arkfile_pack_group_\(group.id)_toggle_all")
                 }
             }
             Text(summaryText)
-                .font(.caption2)
+                .font(.footnote)
                 .monospacedDigit()
                 .foregroundStyle(Color.arkTextMuted)
                 .fixedSize(horizontal: false, vertical: true)
-            if group.group == .streetMaps {
+            if group.group == .streetMaps && (!hasPacks || isExpanded || isSearching) {
                 Text("The included base offline map remains available. These optional Full Library downloads add higher-detail street coverage by U.S. region.")
                     .font(.caption2)
                     .foregroundStyle(Color.arkTextMuted)
@@ -796,6 +1090,52 @@ struct ArkFileEssentialsSelectionReviewView: View {
         }
     }
 
+    private var selectedTitlesSheet: some View {
+        NavigationStack {
+            List {
+                if itemsToDownload.isEmpty {
+                    Text("No titles selected.")
+                } else {
+                    Section {
+                        ForEach(itemsToDownload) { item in
+                            Button {
+                                excludedKeys.insert(item.id)
+                            } label: {
+                                HStack {
+                                    Image(systemName: "minus.circle")
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(item.name).foregroundStyle(Color.arkTextPrimary)
+                                        Text(Self.byteFormatter.string(fromByteCount: item.sizeBytes))
+                                            .font(.caption).foregroundStyle(Color.arkTextMuted)
+                                    }
+                                }
+                            }.accessibilityHint("Deselect this title")
+                        }
+                    } footer: {
+                        Text("Tap a title to deselect it. This won’t delete any files.")
+                    }
+                    LabeledContent("Selected download size", value: Self.byteFormatter.string(fromByteCount: bytesToDownload))
+                        .font(.headline).fixedSize(horizontal: false, vertical: true)
+                    if itemsToDownload.contains(where: { $0.type == .map }) {
+                        Text("We’ll show any extra shared map files and the total before you confirm.")
+                    }
+                    Button("Clear selection") {
+                        excludedKeys.formUnion(itemsToDownload.map(\.id))
+                        reviewSelectedTitles = false
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Color.arkAppBackground)
+            .arkHorizonTitle("Selected titles")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { reviewSelectedTitles = false }
+                }
+            }
+        }
+    }
+
     private var footer: some View {
         VStack(alignment: .leading, spacing: 8) {
             if hasInsufficientReportedStorage {
@@ -811,16 +1151,24 @@ struct ArkFileEssentialsSelectionReviewView: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("arkfile_pack_storage_blocking_warning")
             }
-            HStack(spacing: 8) {
+            let footerLayout = dynamicTypeSize >= .xxLarge
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+                : AnyLayout(HStackLayout(spacing: 8))
+            footerLayout {
                 Text(compactFooterSummaryText)
                     .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .fixedSize(horizontal: false, vertical: true)
                     .layoutPriority(0)
                     .accessibilityIdentifier(
                         "arkfile_pack_selection_footer_summary"
                     )
-                Spacer(minLength: 0)
+                if managementMode && !itemsToDownload.isEmpty {
+                    Button("Review") { reviewSelectedTitles = true }
+                        .font(.subheadline.bold())
+                        .foregroundStyle(Color.arkInteractiveForeground)
+                        .accessibilityIdentifier("arkfile_review_selected_titles")
+                }
+                if dynamicTypeSize < .xxLarge { Spacer(minLength: 0) }
                 Text(Self.byteFormatter.string(fromByteCount: bytesToDownload))
                     .font(.subheadline.bold())
                     .monospacedDigit()
@@ -832,18 +1180,23 @@ struct ArkFileEssentialsSelectionReviewView: View {
             }
             .frame(maxWidth: .infinity)
             Button {
-                confirmSelection()
+                if managementMode && (updates.canResume || updates.isBusy) {
+                    showPausedDownload = true
+                } else {
+                    confirmSelection()
+                }
             } label: {
-                Text(confirmButtonTitle)
+                Text(managementMode && (updates.canResume || updates.isBusy) ? (updates.isBusy ? "View download progress" : "Review paused download") : confirmButtonTitle)
                     .font(.headline)
-                    .lineLimit(1)
+                    .lineLimit(nil)
                     .minimumScaleFactor(0.8)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
             }
             .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.roundedRectangle(radius: 12))
             .tint(Color.arkPrimary)
-            .disabled(!canConfirmSelection)
+            .disabled(!canConfirmSelection && !(managementMode && (updates.canResume || updates.isBusy)))
             .accessibilityIdentifier("arkfile_pack_selection_confirm_action")
         }
         .padding(.horizontal, 14)
@@ -938,6 +1291,7 @@ struct ArkFileEssentialsSelectionReviewView: View {
 
     private var confirmButtonTitle: String {
         if isPreparingDownload { return "Checking download size…" }
+        if managementMode, updates.isBusy { return "Individual download in progress…" }
         if itemsToDownload.isEmpty {
             if purpose == .upgradeFromEssentials {
                 return "Continue to Upgrade — Download Later"
@@ -957,7 +1311,8 @@ struct ArkFileEssentialsSelectionReviewView: View {
         return selectedItems.count == allItems.count ? "\(confirmTitle) (Full Pack)" : confirmTitle
     }
 
-    private func loadCatalog() {
+    private func loadCatalog(preservingSelection: Bool) {
+        let draft = Set(itemsToDownload.map(\.id))
         guard let catalog = try? ArkFileContentCatalog.loadBundled() else {
             return
         }
@@ -969,12 +1324,12 @@ struct ArkFileEssentialsSelectionReviewView: View {
                       seenKeys.insert(key).inserted else {
                     return nil
                 }
+                let name = ArkFileContentDisplayName.displayName(
+                    for: item.name, relativePath: item.normalizedRelativePath
+                )
                 return SelectableItem(
                     id: key,
-                    name: ArkFileContentDisplayName.displayName(
-                        for: item.name,
-                        relativePath: item.normalizedRelativePath
-                    ),
+                    name: item.type == .map ? ArkFileLibraryDiscovery.mapDisplayName(for: key, fallback: name) : name,
                     displayGroup: ArkFileContentDisplayGroup.group(for: item),
                     subcategory: item.subcategory,
                     sizeBytes: item.sizeBytes,
@@ -984,7 +1339,9 @@ struct ArkFileEssentialsSelectionReviewView: View {
                     variantGroup: item.normalizedVariantGroup,
                     variantLabel: item.variantLabel,
                     variantDefault: item.variantDefault == true,
-                    summary: item.summary
+                    summary: ArkFileLibraryDiscovery.titleSummary(
+                        item.summary, path: item.normalizedRelativePath, type: item.type
+                    )
                 )
             }
         }
@@ -1010,8 +1367,9 @@ struct ArkFileEssentialsSelectionReviewView: View {
         // legacy install/resume state, not a new shopping basket. Developer
         // previews may explicitly seed selections to exercise large layouts.
         let startingExclusions: Set<String>
-        if managementMode,
-           !startsWithSavedSelection {
+        if preservingSelection, managementMode {
+            startingExclusions = seenKeys.subtracting(draft.subtracting(installedIDs))
+        } else if managementMode, !startsWithSavedSelection {
             startingExclusions = seenKeys
         } else {
             startingExclusions = ArkFileDownloadReviewGroupPlan.initialExclusions(
@@ -1024,7 +1382,12 @@ struct ArkFileEssentialsSelectionReviewView: View {
             catalog: catalog,
             libraryItems: contentLibrary.allLibraryItems
         )
-        if managementMode, tier == .complete {
+        if preservingSelection {
+            let order = groups.map(\.id)
+            groups = catalogGroups.sorted {
+                (order.firstIndex(of: $0.id) ?? Int.max) < (order.firstIndex(of: $1.id) ?? Int.max)
+            }
+        } else if managementMode, tier == .complete {
             let inputs = catalogGroups.map { group in
                 let selectedMissing = group.items.filter {
                     !$0.isInstalled && !excludedKeys.contains($0.id)
@@ -1044,7 +1407,7 @@ struct ArkFileEssentialsSelectionReviewView: View {
             expandedAlreadyInEssentialsIDs = plan.expandedIncludedGroupIDs
         } else {
             groups = catalogGroups
-            expandedGroupIDs = tier == .complete
+            expandedGroupIDs = managementMode || tier == .complete
                 ? []
                 : Set(catalogGroups.map(\.id))
             expandedAlreadyInEssentialsIDs = []
@@ -1071,6 +1434,9 @@ struct ArkFileEssentialsSelectionReviewView: View {
     }
 
     private func itemSubtitle(for item: SelectableItem) -> String {
+        if item.type == .map, let region = ArkFileLibraryDiscovery.mapRegion(for: item.id) {
+            return region.statesDescription
+        }
         var parts = [
             ArkFilePackSelectionPresentation.itemGroupLabel(
                 displayGroup: item.displayGroup,

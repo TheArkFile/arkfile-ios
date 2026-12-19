@@ -313,7 +313,7 @@ struct Kiwix: App {
     var body: some Scene {
         WindowGroup {
             applicationRoot
-                .tint(Color.arkTeal)
+                .tint(Color.arkInteractiveForeground)
                 .environment(\.managedObjectContext, Database.shared.viewContext)
                 .environmentObject(library)
                 .environmentObject(selection)

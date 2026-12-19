@@ -347,6 +347,12 @@ final class ArkFileMapTrackRecorder: ObservableObject {
             }
     }
 
+    /// Simply opening a map should never trigger the first system permission prompt.
+    var mayShowLocationOnOpen: Bool {
+        driver.authorizationStatus == .authorizedWhenInUse || driver.authorizationStatus == .authorizedAlways
+    }
+    var awaitsLocationPermission: Bool { driver.authorizationStatus == .notDetermined && driver.servicesEnabled }
+
     var isRecording: Bool { recordingState == .recording }
     var isSessionActive: Bool { recordingState.isActive }
     var hasDraft: Bool { draftID != nil || hasUnreadableDraft }

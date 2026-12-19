@@ -108,42 +108,55 @@ extension Color {
     static let arkSurface = Color(red: 1.0, green: 253 / 255, blue: 246 / 255)
     static let arkBorder = Color(red: 108 / 255, green: 90 / 255, blue: 59 / 255).opacity(0.25)
 
+    // The illustrated horizon and dark navigation bars keep their ink and
+    // paper colors in both appearances. Body text uses the adaptive pair.
+    static let arkHorizon = Color(red: 15 / 255, green: 48 / 255, blue: 54 / 255)
+    static let arkFoam = Color(red: 1, green: 246 / 255, blue: 223 / 255)
+    static let arkSunset = Color(red: 1, green: 174 / 255, blue: 75 / 255)
+    static let arkEmber = arkAdaptiveColor(
+        light: (151 / 255, 66 / 255, 29 / 255, 1),
+        dark: (255 / 255, 185 / 255, 105 / 255, 1)
+    )
     static let arkAppBackground = arkAdaptiveColor(
-        light: (248 / 255, 233 / 255, 175 / 255, 1),
-        dark: (15 / 255, 29 / 255, 27 / 255, 1)
+        light: (252 / 255, 248 / 255, 239 / 255, 1),
+        dark: (11 / 255, 36 / 255, 41 / 255, 1)
     )
     static let arkMapBackground = arkAdaptiveColor(
         light: (0.77, 0.88, 0.91, 1),
         dark: (15 / 255, 29 / 255, 27 / 255, 1)
     )
     static let arkAppSurface = arkAdaptiveColor(
-        light: (1, 253 / 255, 246 / 255, 1),
-        dark: (18 / 255, 26 / 255, 25 / 255, 1)
+        light: (255 / 255, 252 / 255, 245 / 255, 1),
+        dark: (19 / 255, 53 / 255, 58 / 255, 1)
     )
     static let arkAppSurfaceSecondary = arkAdaptiveColor(
-        light: (248 / 255, 233 / 255, 175 / 255, 1),
-        dark: (24 / 255, 34 / 255, 32 / 255, 1)
+        light: (238 / 255, 236 / 255, 226 / 255, 1),
+        dark: (28 / 255, 60 / 255, 64 / 255, 1)
     )
     static let arkTextPrimary = arkAdaptiveColor(
-        light: (43 / 255, 23 / 255, 14 / 255, 1),
-        dark: (241 / 255, 231 / 255, 212 / 255, 1)
+        light: (15 / 255, 50 / 255, 51 / 255, 1),
+        dark: (255 / 255, 243 / 255, 217 / 255, 1)
     )
     static let arkTextMuted = arkAdaptiveColor(
-        light: (108 / 255, 90 / 255, 59 / 255, 1),
-        dark: (203 / 255, 180 / 255, 140 / 255, 1)
+        light: (69 / 255, 92 / 255, 89 / 255, 1),
+        dark: (195 / 255, 213 / 255, 206 / 255, 1)
     )
     static let arkPrimary = arkAdaptiveColor(
-        light: (18 / 255, 63 / 255, 62 / 255, 1),
-        dark: (52 / 255, 106 / 255, 84 / 255, 1)
+        light: (14 / 255, 76 / 255, 72 / 255, 1),
+        dark: (35 / 255, 100 / 255, 93 / 255, 1)
     )
     /// Foreground links and icons need a brighter dark-mode color than filled buttons.
     static let arkInteractiveForeground = arkAdaptiveColor(
-        light: (18 / 255, 63 / 255, 62 / 255, 1),
-        dark: (141 / 255, 206 / 255, 176 / 255, 1)
+        light: (13 / 255, 81 / 255, 75 / 255, 1),
+        dark: (168 / 255, 222 / 255, 208 / 255, 1)
+    )
+    static let arkEmergency = arkAdaptiveColor(
+        light: (162 / 255, 46 / 255, 48 / 255, 1),
+        dark: (255 / 255, 164 / 255, 154 / 255, 1)
     )
     static let arkLockedForeground = arkAdaptiveColor(
-        light: (151 / 255, 65 / 255, 18 / 255, 1),
-        dark: (240 / 255, 172 / 255, 105 / 255, 1)
+        light: (96 / 255, 79 / 255, 68 / 255, 1),
+        dark: (217 / 255, 203 / 255, 192 / 255, 1)
     )
     static let arkPrimaryHover = arkAdaptiveColor(
         light: (52 / 255, 106 / 255, 84 / 255, 1),
@@ -166,8 +179,8 @@ extension Color {
         dark: (233 / 255, 194 / 255, 30 / 255, 0.35)
     )
     static let arkAppBorder = arkAdaptiveColor(
-        light: (108 / 255, 90 / 255, 59 / 255, 0.25),
-        dark: (248 / 255, 233 / 255, 175 / 255, 0.18)
+        light: (30 / 255, 68 / 255, 59 / 255, 0.14),
+        dark: (198 / 255, 224 / 255, 217 / 255, 0.19)
     )
 }
 

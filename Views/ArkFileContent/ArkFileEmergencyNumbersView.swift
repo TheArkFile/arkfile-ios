@@ -22,7 +22,7 @@ import SwiftUI
 struct ArkFileEmergencyNumbersView: View {
     @Environment(\.openURL) private var openURL
 
-    private struct EmergencyNumber: Identifiable {
+    struct EmergencyNumber: Identifiable {
         let name: String
         let displayNumber: String
         let dialString: String
@@ -32,26 +32,26 @@ struct ArkFileEmergencyNumbersView: View {
         var id: String { dialString }
     }
 
-    private let numbers: [EmergencyNumber] = [
+    static let numbers: [EmergencyNumber] = [
         EmergencyNumber(
             name: "Emergency Services",
             displayNumber: "911",
             dialString: "911",
-            detail: "Life-threatening danger, severe injury, fire, or crime in progress (US).",
+            detail: "For immediate danger, serious illness or injury, fire or a crime in progress. Give your location first.",
             systemImage: "cross.circle.fill"
         ),
         EmergencyNumber(
             name: "Poison Control",
             displayNumber: "1-800-222-1222",
             dialString: "18002221222",
-            detail: "Free, 24 hours. Swallowed chemicals or medication, bites, stings, fumes.",
+            detail: "Call right away for suspected poisoning. If the person collapses, has a seizure, cannot wake up or has trouble breathing, call 911 first.",
             systemImage: "cross.vial.fill"
         ),
         EmergencyNumber(
             name: "Suicide & Crisis Lifeline",
             displayNumber: "988",
             dialString: "988",
-            detail: "Free, 24 hours. Call or text for a mental health or suicide crisis.",
+            detail: "Call or text for crisis support. This button starts a call. For immediate physical danger, call 911.",
             systemImage: "heart.circle.fill"
         )
     ]
@@ -60,12 +60,9 @@ struct ArkFileEmergencyNumbersView: View {
         List {
             Section {
                 Text(
-                    "Tapping Call asks iOS to open "
+                    "These numbers are for the U.S. Elsewhere, use local emergency numbers. Call opens "
                         + "\(ArkFileDeviceCopy.compatibleCallingService). "
-                        + "Availability and confirmation depend on the "
-                        + "calling services configured for this device. "
-                        + "The guidance in the Survival Guide works fully "
-                        + "offline."
+                        + "Calls require service. If a call fails, try another phone or send someone for help. The Survival Guide works offline."
                 )
                     .font(.caption)
                     .foregroundStyle(Color.arkTextMuted)
@@ -73,7 +70,7 @@ struct ArkFileEmergencyNumbersView: View {
                     .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4))
             }
             Section {
-                ForEach(numbers) { number in
+                ForEach(Self.numbers) { number in
                     HStack(spacing: 12) {
                         Image(systemName: number.systemImage)
                             .font(.title3)

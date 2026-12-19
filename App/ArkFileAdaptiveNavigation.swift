@@ -34,6 +34,7 @@ enum ArkFileAdaptiveDestination: String, CaseIterable, Hashable, Sendable {
     case saved
     case map
     case savedWeather
+    case survivalGuide
     case preparedness
     case localSharing
     case settings
@@ -47,7 +48,8 @@ enum ArkFileAdaptiveDestination: String, CaseIterable, Hashable, Sendable {
         case .saved: "Saved"
         case .map: "Map"
         case .savedWeather: "Saved Weather"
-        case .preparedness: "Preparedness"
+        case .survivalGuide: "Survival Guide"
+        case .preparedness: "Tools"
         case .localSharing: "Local Sharing"
         case .settings: "Settings"
         case .reader: "Reading"
@@ -62,6 +64,7 @@ enum ArkFileAdaptiveDestination: String, CaseIterable, Hashable, Sendable {
         case .saved: "bookmark"
         case .map: "map"
         case .savedWeather: "cloud.sun"
+        case .survivalGuide: "book.closed"
         case .preparedness: "checklist"
         case .localSharing: "wifi"
         case .settings: "gearshape"
@@ -105,7 +108,8 @@ enum ArkFileAdaptiveRoute: Hashable, Sendable {
         case .saved: .saved
         case .map: .map
         case .savedWeather: .savedWeather
-        case .preparedness: .preparedness
+        case .preparedness(.survivalGuide): .survivalGuide
+        case .preparedness(.toolkit): .preparedness
         case .localSharing: .localSharing
         case .settings: .settings
         case .reader: .reader
@@ -352,6 +356,7 @@ struct ArkFileAdaptiveNavigationSnapshot: Equatable, Sendable {
 /// SwiftUI scene; there is intentionally no process-global singleton.
 @MainActor
 final class ArkFileAdaptiveNavigationState: ObservableObject {
+    let libraryScene = ArkFileLibraryScene()
     @Published var homeOnboardingRequest: ArkFileOnboardingDestination?
     @Published private(set) var snapshot = ArkFileAdaptiveNavigationSnapshot()
 
@@ -492,6 +497,7 @@ enum ArkFileAdaptiveNotificationRoutePolicy {
             }
             return .select(.importedFile(fileID: fileID))
         case .arkFileOpenContentDownloads:
+            if notification.userInfo?["showLibrary"] as? Bool == true { return .select(.library) }
             return .select(
                 .downloads(
                     relativePath: notification.userInfo?["relativePath"] as? String

@@ -29,6 +29,8 @@ struct CompactTabView: View {
     @EnvironmentObject private var navigation: NavigationViewModel
     @EnvironmentObject private var library: LibraryViewModel
     @Environment(\.dismissSearch) private var dismissSearch
+    @Environment(\.arkFileLibraryScene) private var libraryScene
+    @State private var presentingLibrary = false
     @State private var presentedSheet: PresentedSheet?
     @ObservedObject private var browser: BrowserViewModel
     @StateObject private var arkFileContentLibrary = ArkFileLocalContentLibrary.shared
@@ -63,8 +65,8 @@ struct CompactTabView: View {
         case customHotspot // for custom iPhone apps only
         case hotspotShare(url: URL)
         case settings(scrollToHotspot: Bool)
-        case survivalGuide(sectionID: String?)
-        case preparedness
+        case survivalGuide(sectionID: String?, blockID: String? = nil)
+        case preparedness(String?)
         case map
 
         var ownsInstallerAlerts: Bool {
@@ -85,8 +87,8 @@ struct CompactTabView: View {
             case .hotspotShare: return "hotspot-share"
             case .customHotspot: return "custom-hotspot"
             case .settings: return "settings"
-            case .survivalGuide: return "survival-guide"
-            case .preparedness: return "preparedness"
+            case .survivalGuide(let section, let block): return "survival-guide-\(block ?? section ?? "all")"
+            case .preparedness(let view): return "preparedness-\(view ?? "all")"
             case .map: return "map"
             }
         }
@@ -109,6 +111,8 @@ struct CompactTabView: View {
     }
 
     private func applyGoHomeState() {
+        libraryScene?.reset()
+        presentingLibrary = false
         if ArkFileAdaptiveHomeTransitionPolicy.clearsCurrentReader(
             usesSingleReader:
                 NavigationViewModel.usesArkFileSingleReaderRouting
@@ -146,6 +150,24 @@ struct CompactTabView: View {
             mapPurchaseContext: $mapPurchaseContext)
         .id(browser.tabID)
         .toolbar {
+            if libraryScene?.articleOrigin != nil {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        libraryScene?.requestReturn()
+                        presentingLibrary = true
+                        contentDownloadGroup = nil
+                        presentedSheet = .arkFileContentDownloads(relativePath: nil)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.backward")
+                            Text("Library")
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .accessibilityLabel("Back to Library")
+                    .accessibilityIdentifier("arkfile_article_back_library")
+                }
+            }
             ToolbarItemGroup(placement: .bottomBar) {
                 Spacer()
                 ArkFileHomeLogoButton(action: goHome)
@@ -218,11 +240,18 @@ struct CompactTabView: View {
             case .library(downloads: true):
                 Library(dismiss: dismiss, tabItem: .downloads)
             case .arkFileContentDownloads(let relativePath):
-                NavigationStack {
+                ArkFileLibraryStack { path in
                     ArkFileContentBrowserView(
+                        path: path,
                         openItem: openArkFileContent,
+                        openRecent: { _, entry in
+                            self.presentedSheet = nil
+                            openArkFileBookmark(entry)
+                        },
                         initialTargetRelativePath: relativePath,
-                        initialGroup: contentDownloadGroup
+                        initialGroup: contentDownloadGroup,
+                        initialPage: !presentingLibrary && (relativePath ?? "").isEmpty && contentDownloadGroup == nil
+                            ? .downloads : nil
                     )
                     .id((relativePath ?? "all") + (contentDownloadGroup?.id ?? ""))
                         .toolbar {
@@ -241,9 +270,9 @@ struct CompactTabView: View {
             case .hotspotShare(let url):
                 // comes from HotspotZimFilesSelection
                 ActivityViewController(activityItems: [url].compactMap { $0 })
-            case .survivalGuide(let sectionID):
+            case .survivalGuide(let sectionID, let blockID):
                 NavigationStack {
-                    ArkFileSurvivalGuideView(initialSectionID: sectionID)
+                    ArkFileSurvivalGuideView(initialSectionID: sectionID, initialBlockID: blockID)
                         .toolbar {
                             ToolbarItem(placement: .cancellationAction) {
                                 Button(LocalString.common_button_done) {
@@ -253,9 +282,9 @@ struct CompactTabView: View {
                             }
                         }
                 }
-            case .preparedness:
+            case .preparedness(let view):
                 NavigationStack {
-                    ArkFilePreparednessToolkitView()
+                    ArkFilePreparednessToolkitView(selectedViewID: view)
                         .toolbar {
                             ToolbarItem(placement: .cancellationAction) {
                                 Button(LocalString.common_button_done) {
@@ -409,6 +438,7 @@ struct CompactTabView: View {
             presentedSheet = .map
         }
         .onReceive(openContentDownloads) { notification in
+            presentingLibrary = notification.userInfo?["showLibrary"] as? Bool == true
             let groupID = notification.userInfo?["group"] as? String
             contentDownloadGroup = ArkFileContentDisplayGroup.allCases.first { $0.id == groupID }
             activeReaderDestination = nil
@@ -418,13 +448,13 @@ struct CompactTabView: View {
         }
         .onReceive(openGuideSection) { notification in
             let sectionID = notification.userInfo?["sectionID"] as? String
-            presentedSheet = .survivalGuide(sectionID: sectionID)
+            presentedSheet = .survivalGuide(
+                sectionID: sectionID,
+                blockID: notification.userInfo?["blockID"] as? String
+            )
         }
         .onReceive(openToolkitView) { notification in
-            if let view = notification.userInfo?["view"] as? String {
-                UserDefaults.standard.set(view, forKey: "arkfile.toolkit.selected-view.v1")
-            }
-            presentedSheet = .preparedness
+            presentedSheet = .preparedness(notification.userInfo?["view"] as? String)
         }
         .onReceive(openLibraryItem) { notification in
             guard Device.current == .iPhone else {
@@ -585,7 +615,7 @@ struct CompactTabView: View {
 
     private func openArkFileBookmark(_ bookmark: ArkFileContentBookmark) {
         let readerOpenIntent = ArkFileReaderOpenIntentCoordinator.shared.beginForCurrentReader()
-        guard let item = arkFileContentLibrary.allItems.first(where: { $0.relativePath == bookmark.relativePath }) else {
+        guard let item = ArkFileSavedContentIdentity.item(for: bookmark, in: arkFileContentLibrary.allItems) else {
             arkFileOpenError = "ArkFile could not find \(bookmark.fileName) in the local library. The Saved entry was kept."
             return
         }
@@ -783,10 +813,7 @@ private struct Content<LaunchModel>: View where LaunchModel: LaunchProtocol {
                 case .fetching:
                     FetchingCatalogView()
                 case .list:
-                    LocalLibraryList(
-                        browser: browser,
-                        canPresentInstallerAlerts: canPresentInstallerAlerts
-                    )
+                    LocalLibraryList(browser: browser)
                 case .welcome(let welcomeViewState):
                     WelcomeCatalog(
                         viewState: welcomeViewState,

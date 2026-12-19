@@ -191,8 +191,19 @@ struct ArkFileOfflineReadinessView: View {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(issue.title).fontWeight(.semibold)
                                 Text(issue.detail)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .font(.subheadline)
+                                    .foregroundStyle(Color.arkTextPrimary)
+                                if let path = issue.repairPath,
+                                   let item = ArkFileEditionReviewPolicy.repairItem(path: path) {
+                                    NavigationLink {
+                                        ArkFileContentUpdatesView(initialTargetRelativePath: path, repairRequested: true)
+                                    } label: {
+                                        Label("Repair download", systemImage: "arrow.clockwise")
+                                            .frame(minHeight: 48)
+                                    }
+                                    .disabled(checker.isRunning)
+                                    .accessibilityLabel("Repair \(item.catalog.name)")
+                                }
                             }
                         } icon: {
                             Image(systemName: issue.severity == .failure ? "exclamationmark.triangle.fill" : "info.circle.fill")

@@ -354,6 +354,7 @@ struct ArkFileOfflineMapView: View {
     @State private var gpxImportTask: Task<Void, Never>?
     @State private var isWaitingForContentMutation: Bool
     @State private var isMapVisible = false
+    @State private var locateAfterPermission = false
     @State private var ownsLiveUpdateRequest = false
     @State private var locationActionTask: Task<Void, Never>?
     @State private var selectedCoordinateCandidate: ArkFileMapCoordinate?
@@ -431,7 +432,7 @@ struct ArkFileOfflineMapView: View {
         VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 0) {
                 Label(mapCoverageStatus, systemImage: "map")
-                    .font(.caption.weight(.semibold))
+                    .font(.subheadline.weight(.semibold))
                     .fixedSize(horizontal: false, vertical: true)
                     .multilineTextAlignment(.leading)
                     .padding(.horizontal, 11)
@@ -466,42 +467,32 @@ struct ArkFileOfflineMapView: View {
     }
 
     private var mapActionBar: some View {
-        HStack(spacing: 12) {
-            Button {
-                showMapDownloads()
-            } label: {
-                Label("Download Maps", systemImage: "arrow.down.circle")
-                    .font(.body.weight(.semibold))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 12)
-                    .frame(minHeight: 48)
-                    .background(Color.arkTeal, in: RoundedRectangle(cornerRadius: 20))
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("arkfile_download_maps")
-
-            Spacer(minLength: 0)
-
-            Button {
-                locateMe()
-            } label: {
-                Image(systemName: "location")
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(Color.arkInteractiveForeground)
-                    .frame(width: 48, height: 48)
-                    .background(.regularMaterial, in: Circle())
-                    .overlay(Circle().strokeBorder(Color.arkBorder.opacity(0.6)))
-            }
-            .buttonStyle(.plain)
-            .disabled(isAccessBlocked || !resources.hasVectorMap)
-            .accessibilityLabel("Go to my location")
-            .accessibilityIdentifier("arkfile_map_location")
+        HStack(alignment: .center, spacing: 5) {
+            mapAction("My location", symbol: "location", id: "location", action: locateMe)
+                .disabled(isAccessBlocked || !resources.hasVectorMap)
+            mapAction("Find places", symbol: "magnifyingglass", id: "places", action: showNearestPlaces)
+                .disabled(isAccessBlocked || !resources.hasVectorMap)
+            mapAction("Download maps", symbol: "arrow.down.circle", id: "downloads") { showMapDownloads() }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 8).padding(.vertical, 6)
         .background(.regularMaterial)
+    }
+
+    private func mapAction(_ title: String, symbol: String, id: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: symbol).font(.title3.weight(.semibold)).accessibilityHidden(true)
+                Text(title).font(.subheadline.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, minHeight: 64)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(Color.arkInteractiveForeground)
+        .accessibilityIdentifier(id == "downloads" ? "arkfile_download_maps" : "arkfile_map_\(id)")
     }
 
     private var mapCanvas: some View {
@@ -670,12 +661,6 @@ struct ArkFileOfflineMapView: View {
                             Label("Waypoints", systemImage: "mappin.and.ellipse")
                         }
                         Button {
-                            showNearestPlaces()
-                        } label: {
-                            Label("Find Places in This Area", systemImage: "cross.circle")
-                        }
-                        .disabled(isAccessBlocked || !resources.hasVectorMap)
-                        Button {
                             shareMyLocation()
                         } label: {
                             Label("Share My Location", systemImage: "square.and.arrow.up")
@@ -720,14 +705,20 @@ struct ArkFileOfflineMapView: View {
             refreshAccessAndResources()
             // Coordinate selection is deliberately map-only. It must not
             // borrow the trail recorder's continuous location pipeline.
-            isMapVisible = !isCoordinateSelectionMode && automaticallyTracksLocation
+            isMapVisible = !isCoordinateSelectionMode && automaticallyTracksLocation && trackRecorder.mayShowLocationOnOpen
             reconcileLocationAccess()
             if !isCoordinateSelectionMode {
                 consumePendingMapLocationIfNeeded()
                 consumePendingGPXImportIfNeeded()
             }
         }
+        .onChange(of: trackRecorder.awaitsLocationPermission) { _, pending in
+            guard locateAfterPermission, !pending else { return }
+            locateAfterPermission = false
+            if isMapVisible && !isShowingMapPacks && !isAccessBlocked { locateMe() }
+        }
         .onDisappear {
+            locateAfterPermission = false
             cancelPendingLocationAction()
             isMapVisible = false
             reconcileLocationAccess()
@@ -1215,7 +1206,7 @@ struct ArkFileOfflineMapView: View {
             if isWaitingForContentMutation {
                 Text("ArkFile is finishing a verified content update. The offline map will reopen automatically.")
             } else {
-                Text("The installed offline map could not be opened from verified local storage. Keep your other offline content in place and use Manage Downloads to repair the map when a network is available.")
+                Text("This map couldn’t be opened. Connect to the internet and choose Download maps to check your coverage. Your other downloads are unchanged.")
             }
         }
         .padding()
@@ -1635,7 +1626,9 @@ struct ArkFileOfflineMapView: View {
 
     private func locateMe() {
         isMapVisible = true
+        locateAfterPermission = trackRecorder.awaitsLocationPermission
         reconcileLocationAccess()
+        guard !locateAfterPermission else { return }
         withFreshLocation { location in
             focusRequest = ArkFileMapFocusRequest(nonce: UUID(), coordinate: location)
         }
@@ -2094,6 +2087,7 @@ struct ArkFileOfflineMapView: View {
 
     private func reconcileLocationAccess() {
         if isAccessBlocked || isShowingMapPacks || !resources.hasVectorMap {
+            locateAfterPermission = false
             cancelPendingLocationAction()
         }
         let actions = ArkFileMapLocationAccessPolicy.actions(
@@ -2417,6 +2411,8 @@ private struct ArkFileMapPacksSheet: View {
                 Section {
                     Label("World overview · Included with ArkFile", systemImage: "checkmark.circle.fill")
                         .font(.subheadline.weight(.semibold))
+                    Text("The free base map gives a world overview. Download a region for street detail offline.")
+                        .font(.body).fixedSize(horizontal: false, vertical: true)
                     Text(currentCoverageDescription)
                         .font(.caption)
                         .foregroundStyle(.secondary)

@@ -16,397 +16,63 @@
 #if os(iOS)
 import SwiftUI
 
-struct ArkFileSurvivalGuideView: View {
-    /// Optional section to expand and scroll to on first appearance, so other
-    /// surfaces (emergency card, unified search) can deep-link into the guide.
-    var initialSectionID: String?
-    /// Optional block to scroll to (more precise than a section); the owning
-    /// section is expanded automatically.
-    var initialBlockID: String?
-
-    @State private var searchText = ""
-    @State private var expandedSectionIDs: Set<String>
-
-    private static let topAnchorID = "arkfile-survival-guide-top"
-    private let sections = ArkFileSurvivalGuideContent.sections
-
-    init(initialSectionID: String? = nil, initialBlockID: String? = nil) {
-        self.initialSectionID = initialSectionID
-        self.initialBlockID = initialBlockID
-        var expanded = Set(["intro", "water", "shelter", "medical"])
-        // Seed the deep-link target as expanded from the very first layout pass;
-        // expanding it in onAppear re-laid-out the list mid-presentation and the
-        // one-shot scroll could fire before the target block had geometry.
-        if let targetSection = Self.targetSectionID(
-            sectionID: initialSectionID,
-            blockID: initialBlockID,
-            sections: ArkFileSurvivalGuideContent.sections
-        ) {
-            expanded.insert(targetSection)
-        }
-        _expandedSectionIDs = State(initialValue: expanded)
-    }
-
-    private static func targetSectionID(
-        sectionID: String?,
-        blockID: String?,
-        sections: [ArkFileSurvivalGuideSection]
-    ) -> String? {
-        if let sectionID {
-            return sectionID
-        }
-        guard let blockID else {
-            return nil
-        }
-        return sections.first { $0.blocks.contains { $0.id == blockID } }?.id
-    }
-
-    private var trimmedQuery: String {
-        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var filteredSections: [ArkFileSurvivalGuideSection] {
-        let query = trimmedQuery
-        guard !query.isEmpty else { return sections }
-        return sections.filter { $0.matches(query) }
-    }
-
-    var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    header
-                        .id(Self.topAnchorID)
-                    toolbar(proxy: proxy)
-                    quickJump(proxy: proxy)
-
-                    if filteredSections.isEmpty {
-                        ContentUnavailableView(
-                            "No matching sections",
-                            systemImage: "magnifyingglass",
-                            description: Text("Try water, shelter, fire, medical, vehicle, or recovery.")
-                        )
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 32)
-                    } else {
-                        ForEach(filteredSections) { section in
-                            ArkFileSurvivalGuideSectionCard(
-                                section: section,
-                                isExpanded: searchText.isEmpty ? expandedSectionIDs.contains(section.id) : true,
-                                highlightQuery: trimmedQuery,
-                                toggle: { toggle(section.id) }
-                            )
-                            .id(section.id)
-                        }
-                    }
-                }
-                .padding(.horizontal, 18)
-                .padding(.top, 18)
-                .padding(.bottom, 42)
-                .frame(maxWidth: 960, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .top)
-                .accessibilityIdentifier("arkfile_survival_guide_root")
-            }
-            .background(Color.arkSand.ignoresSafeArea())
-            .safeAreaInset(edge: .bottom) {
-                backToTopButton(proxy: proxy)
-            }
-            .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        scrollToTop(proxy: proxy)
-                    } label: {
-                        Label("Top", systemImage: "arrow.up.to.line")
-                    }
-                    .accessibilityLabel("Back to top")
-                }
-            }
-            .task(id: initialBlockID ?? initialSectionID) {
-                await scrollToInitialTarget(proxy: proxy)
-            }
-        }
-        .navigationTitle("Survival Guide")
-        .navigationBarTitleDisplayMode(.inline)
-        .tint(Color.arkTeal)
-    }
-
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("Survival Guide", systemImage: "book.closed")
-                .font(.title2)
-                .fontWeight(.bold)
-                .foregroundStyle(Color.arkInk)
-            Text("A mobile-first field reference adapted from the desktop ArkFile guide. Search, jump by topic, and expand only what you need in the moment.")
-                .font(.subheadline)
-                .foregroundStyle(Color.arkTaupe)
-                .fixedSize(horizontal: false, vertical: true)
-            Label("Use official local instructions first during active emergencies.", systemImage: "exclamationmark.triangle")
-                .font(.caption)
-                .fontWeight(.semibold)
-                .foregroundStyle(Color.arkAmber)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.arkSurface)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(Color.arkBorder, lineWidth: 1)
-        }
-    }
-
-    private func scrollToInitialTarget(proxy: ScrollViewProxy) async {
-        guard let sectionID = Self.targetSectionID(
-            sectionID: initialSectionID,
-            blockID: initialBlockID,
-            sections: sections
-        ) else { return }
-        expandedSectionIDs.insert(sectionID)
-        let anchorID = initialBlockID ?? sectionID
-        let retryDelays: [UInt64] = [50_000_000, 170_000_000, 320_000_000]
-        for delay in retryDelays {
-            try? await Task.sleep(nanoseconds: delay)
-            guard !Task.isCancelled else { return }
-            proxy.scrollTo(anchorID, anchor: .top)
-        }
-    }
-
-    private func scrollToTop(proxy: ScrollViewProxy) {
-        withAnimation(.easeInOut) {
-            proxy.scrollTo(Self.topAnchorID, anchor: .top)
-        }
-    }
-
-    private func backToTopButton(proxy: ScrollViewProxy) -> some View {
-        HStack {
-            Spacer()
-            Button {
-                scrollToTop(proxy: proxy)
-            } label: {
-                Label("Top", systemImage: "arrow.up.to.line")
-                    .font(.caption)
-                    .fontWeight(.bold)
-                    .foregroundStyle(Color.arkSurface)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
-                    .background(Color.arkTeal)
-                    .clipShape(Capsule())
-                    .shadow(color: Color.arkInk.opacity(0.18), radius: 8, y: 3)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Back to top")
-        }
-        .padding(.horizontal, 18)
-        .padding(.top, 8)
-        .padding(.bottom, 10)
-    }
-
-    private func toolbar(proxy: ScrollViewProxy) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(Color.arkTaupe)
-                TextField("Search water, fire, evacuation, first aid...", text: $searchText)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                if !searchText.isEmpty {
-                    Button {
-                        searchText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(Color.arkTaupe)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Clear search")
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 11)
-            .background(Color.arkSurface)
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color.arkBorder, lineWidth: 1)
-            }
-
-            HStack(spacing: 8) {
-                Button {
-                    expandedSectionIDs = Set(sections.map(\.id))
-                } label: {
-                    Label("Expand all", systemImage: "plus.square.on.square")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-
-                Button {
-                    expandedSectionIDs.removeAll()
-                    if let firstID = sections.first?.id {
-                        withAnimation(.easeInOut) {
-                            proxy.scrollTo(firstID, anchor: .top)
-                        }
-                    }
-                } label: {
-                    Label("Collapse", systemImage: "minus.square")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-            }
-            .font(.caption)
-        }
-    }
-
-    private func quickJump(proxy: ScrollViewProxy) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(sections) { section in
-                    Button {
-                        expandedSectionIDs.insert(section.id)
-                        searchText = ""
-                        withAnimation(.easeInOut) {
-                            proxy.scrollTo(section.id, anchor: .top)
-                        }
-                    } label: {
-                        Label(section.shortTitle, systemImage: section.systemImage)
-                            .font(.caption)
-                            .fontWeight(.semibold)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(Color.arkSurface)
-                            .clipShape(Capsule())
-                            .overlay {
-                                Capsule()
-                                    .stroke(Color.arkBorder, lineWidth: 1)
-                            }
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.vertical, 2)
-        }
-    }
-
-    private func toggle(_ sectionID: String) {
-        if expandedSectionIDs.contains(sectionID) {
-            expandedSectionIDs.remove(sectionID)
-        } else {
-            expandedSectionIDs.insert(sectionID)
-        }
-    }
+enum ArkFileSafetyReview {
+    static let dateLabel = "December 18, 2026"
 }
 
-private struct ArkFileSurvivalGuideSectionCard: View {
-    let section: ArkFileSurvivalGuideSection
-    let isExpanded: Bool
-    let highlightQuery: String
-    let toggle: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button(action: toggle) {
-                HStack(alignment: .top, spacing: 12) {
-                    Image(systemName: section.systemImage)
-                        .font(.headline)
-                        .foregroundStyle(section.accent)
-                        .frame(width: 34, height: 34)
-                        .background(section.accent.opacity(0.12))
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(section.title)
-                            .font(.headline)
-                            .fontWeight(.bold)
-                            .foregroundStyle(Color.arkInk)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Text(section.lede)
-                            .font(.caption)
-                            .foregroundStyle(Color.arkTaupe)
-                            .lineLimit(isExpanded ? nil : 2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 8)
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.caption)
-                        .fontWeight(.bold)
-                        .foregroundStyle(Color.arkTaupe)
-                        .padding(.top, 8)
-                }
-                .padding(14)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if isExpanded {
-                VStack(alignment: .leading, spacing: 12) {
-                    ForEach(section.blocks) { block in
-                        ArkFileSurvivalGuideBlockView(
-                            block: block,
-                            accent: section.accent,
-                            highlightQuery: highlightQuery
-                        )
-                        .id(block.id)
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.bottom, 14)
-            }
-        }
-        .background(Color.arkSurface)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(Color.arkBorder, lineWidth: 1)
-        }
-    }
-}
-
-private struct ArkFileSurvivalGuideBlockView: View {
+struct ArkFileSurvivalGuideBlockView: View {
     let block: ArkFileSurvivalGuideBlock
     let accent: Color
     var highlightQuery: String = ""
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 14) {
             if let title = block.title {
                 Label(title, systemImage: block.style.systemImage)
-                    .font(.subheadline)
-                    .fontWeight(.bold)
+                    .font(.system(.title2, design: .serif, weight: .bold))
+                    .fixedSize(horizontal: false, vertical: true)
                     .foregroundStyle(block.style.titleColor(accent: accent))
             }
             if let body = block.body {
                 Text(highlighted(body))
-                    .font(.subheadline)
-                    .foregroundStyle(Color.arkInk)
+                    .font(.body)
+                    .foregroundStyle(Color.arkTextPrimary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             if !block.lines.isEmpty {
-                VStack(alignment: .leading, spacing: 7) {
+                VStack(alignment: .leading, spacing: 13) {
                     ForEach(Array(block.lines.enumerated()), id: \.offset) { index, line in
-                        HStack(alignment: .top, spacing: 8) {
+                        if index > 0 && (block.id == "medical-choking" || block.id == "medical-child-cpr") {
+                            Divider()
+                        }
+                        HStack(alignment: .top, spacing: 10) {
                             if block.style == .steps {
                                 Text("\(index + 1)")
                                     .font(.caption2)
                                     .fontWeight(.bold)
-                                    .foregroundStyle(Color.arkSurface)
-                                    .frame(width: 22, height: 22)
-                                    .background(accent)
-                                    .clipShape(Circle())
+                                    .foregroundStyle(Color.arkAppSurface)
+                                    .padding(4)
+                                    .frame(minWidth: 24, minHeight: 24)
+                                    .background(accent, in: Capsule())
                             } else {
                                 Image(systemName: block.style.bulletImage)
                                     .font(.caption)
                                     .foregroundStyle(block.style.titleColor(accent: accent))
-                                    .frame(width: 18)
+                                    .frame(minWidth: 18)
                                     .padding(.top, 3)
                             }
                             Text(highlighted(line))
-                                .font(.subheadline)
-                                .foregroundStyle(Color.arkInk)
+                                .font(.body)
+                                .fontWeight(index == 0 && block.id.hasPrefix("medical-") ? .semibold : .regular)
+                                .lineSpacing(2)
+                                .foregroundStyle(Color.arkTextPrimary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
             }
         }
-        .padding(12)
+        .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(block.style.backgroundColor(accent: accent))
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -420,6 +86,13 @@ private struct ArkFileSurvivalGuideBlockView: View {
     /// spot the exact matching phrase instead of rereading a whole section.
     private func highlighted(_ string: String) -> AttributedString {
         var attributed = AttributedString(string)
+        if block.id == "medical-choking" || block.id == "medical-child-cpr" {
+            for label in ["Infant under 1 year.", "Child age 1 to puberty.", "Adult or child age 1 or older.", "In late pregnancy"] {
+                if let range = attributed.range(of: label) {
+                    attributed[range].inlinePresentationIntent = .stronglyEmphasized
+                }
+            }
+        }
         let query = highlightQuery
         guard !query.isEmpty else {
             return attributed
@@ -430,7 +103,7 @@ private struct ArkFileSurvivalGuideBlockView: View {
                 of: query,
                 options: [.caseInsensitive, .diacriticInsensitive]
               ) {
-            attributed[range].backgroundColor = Color.arkAmber.opacity(0.35)
+            attributed[range].backgroundColor = Color.arkLockedForeground.opacity(0.35)
             attributed[range].inlinePresentationIntent = .stronglyEmphasized
             searchStart = range.upperBound
         }
@@ -438,7 +111,7 @@ private struct ArkFileSurvivalGuideBlockView: View {
     }
 }
 
-private struct ArkFileSurvivalGuideSection: Identifiable {
+struct ArkFileSurvivalGuideSection: Identifiable {
     let id: String
     let title: String
     let shortTitle: String
@@ -447,19 +120,13 @@ private struct ArkFileSurvivalGuideSection: Identifiable {
     let accent: Color
     let blocks: [ArkFileSurvivalGuideBlock]
 
-    func matches(_ query: String) -> Bool {
-        searchableText.range(
-            of: query,
-            options: [.caseInsensitive, .diacriticInsensitive]
-        ) != nil
-    }
-
-    private var searchableText: String {
-        ([title, shortTitle, lede] + blocks.flatMap(\.searchableText)).joined(separator: " ")
+    func showing(_ matches: [ArkFileSurvivalGuideBlock]) -> Self {
+        Self(id: id, title: title, shortTitle: shortTitle, lede: lede,
+             systemImage: systemImage, accent: accent, blocks: matches)
     }
 }
 
-private struct ArkFileSurvivalGuideBlock: Identifiable {
+struct ArkFileSurvivalGuideBlock: Identifiable {
     enum Style: Equatable {
         case plain
         case info
@@ -501,11 +168,11 @@ private struct ArkFileSurvivalGuideBlock: Identifiable {
         func titleColor(accent: Color) -> Color {
             switch self {
             case .danger:
-                .red
+                Color.arkEmergency
             case .warning:
-                Color.arkAmber
+                Color.arkLockedForeground
             case .info:
-                Color.arkTeal
+                Color.arkInteractiveForeground
             case .plain, .steps, .checklist:
                 accent
             }
@@ -516,13 +183,13 @@ private struct ArkFileSurvivalGuideBlock: Identifiable {
             case .danger:
                 Color.red.opacity(0.08)
             case .warning:
-                Color.arkAmber.opacity(0.10)
+                Color.arkLockedForeground.opacity(0.10)
             case .info:
-                Color.arkTeal.opacity(0.08)
+                Color.arkInteractiveForeground.opacity(0.08)
             case .steps:
                 accent.opacity(0.08)
             case .plain, .checklist:
-                Color.arkSand.opacity(0.35)
+                Color.arkAppSurfaceSecondary
             }
         }
 
@@ -531,13 +198,13 @@ private struct ArkFileSurvivalGuideBlock: Identifiable {
             case .danger:
                 Color.red.opacity(0.35)
             case .warning:
-                Color.arkAmber.opacity(0.35)
+                Color.arkLockedForeground.opacity(0.35)
             case .info:
-                Color.arkTeal.opacity(0.30)
+                Color.arkInteractiveForeground.opacity(0.30)
             case .steps:
                 accent.opacity(0.30)
             case .plain, .checklist:
-                Color.arkBorder
+                Color.arkAppBorder
             }
         }
     }
@@ -577,147 +244,220 @@ private struct ArkFileSurvivalGuideBlock: Identifiable {
     }
 }
 
-/// Lightweight description of a guide section, exposed so unified search can
-/// surface guide sections without accessing the private content model.
+/// Keep the section as the stable identity. A direct hit can also give the
+/// caller an anchor inside that section, just like the Home emergency links.
 struct ArkFileGuideSearchMatch: Identifiable, Equatable {
     let id: String
+    let blockID: String?
     let title: String
     let systemImage: String
 }
 
 enum ArkFileSurvivalGuideSearch {
+    private static let terms: [String: [String]] = [
+        "medical-cpr": ["cpr", "cardiac arrest", "not breathing", "aed", "chest compressions"],
+        "medical-child-cpr": ["child cpr", "infant cpr", "baby cpr", "pediatric cpr", "cpr for babies", "cpr infant", "cpr baby", "cpr child"],
+        "medical-choking": ["choke", "choking", "heimlich", "baby choking", "infant choking", "child choking"],
+        "medical-bleeding": ["bleeding", "tourniquet", "blood loss", "hemorrhage"],
+        "medical-stroke": ["stroke", "fast", "mini stroke"],
+        "medical-heart-attack": ["heart attack", "chest pain", "chest pressure"],
+        "medical-anaphylaxis": ["allergy", "allergic reaction", "epipen", "anaphylaxis", "epinephrine"],
+        "medical-burns": ["burn", "burns", "scald", "chemical burn", "electrical burn"],
+        "medical-heat-stroke": ["heatstroke", "heat stroke", "heat exhaustion"],
+        "medical-overdose": ["narcan", "overdose", "naloxone"],
+        "medical-seizure": ["seizure", "seizures"],
+        "medical-poisoning": ["poison control", "poison", "poisoning"],
+        "care-infant-feeding": ["formula", "baby formula", "infant formula"],
+        "care-pregnancy": ["pregnant", "childbirth", "labor", "labour", "pregnancy", "birth", "postpartum", "emergency childbirth"],
+        "shelter-carbon-monoxide": ["co alarm", "carbon monoxide", "carbon monoxide poisoning"],
+        "power-generator": ["generator", "generator safety"],
+        "fire-home": ["house fire", "home fire"],
+        "water-treatment": ["boil water", "boiling water", "purification", "water treatment"],
+        "water-boil-advisory": ["boil water advisory"],
+        "food-safety": ["food safety", "fridge", "freezer", "refrigerator"],
+        "hazards-actions": ["tsunami", "tornado", "flood", "lightning", "earthquake", "hurricane"]
+    ]
+
+    /// Show the complete card, including warnings. A heading or common
+    /// emergency term outranks a passing mention in another topic.
+    static func sections(for query: String) -> [ArkFileSurvivalGuideSection] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !term.isEmpty else { return ArkFileSurvivalGuideContent.sections }
+        var direct = [ArkFileSurvivalGuideSection]()
+        var other = [ArkFileSurvivalGuideSection]()
+        for section in ArkFileSurvivalGuideContent.sections {
+            if section.shortTitle.lowercased() == term || section.title.lowercased() == term {
+                direct.append(section)
+                continue
+            }
+            var exact = [ArkFileSurvivalGuideBlock]()
+            var headings = [ArkFileSurvivalGuideBlock]()
+            var mentions = [ArkFileSurvivalGuideBlock]()
+            for block in section.blocks {
+                if terms[block.id]?.contains(term) == true || block.title?.lowercased() == term {
+                    exact.append(block)
+                } else if block.title?.localizedStandardContains(term) == true {
+                    headings.append(block)
+                } else if block.searchableText.contains(where: { $0.localizedStandardContains(term) }) {
+                    mentions.append(block)
+                }
+            }
+            if !exact.isEmpty || !headings.isEmpty {
+                let hit = section.showing(exact + headings + mentions)
+                if exact.isEmpty { direct.append(hit) } else { direct.insert(hit, at: 0) }
+            } else if !mentions.isEmpty {
+                other.append(section.showing(mentions))
+            } else if [section.title, section.shortTitle, section.lede].contains(where: { $0.localizedStandardContains(term) }) {
+                other.append(section)
+            }
+        }
+        return direct + other
+    }
+
     static func matches(for query: String, limit: Int = 3) -> [ArkFileGuideSearchMatch] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 2 else { return [] }
-        return ArkFileSurvivalGuideContent.sections
-            .filter { $0.matches(trimmed) }
-            .prefix(limit)
-            .map { ArkFileGuideSearchMatch(id: $0.id, title: $0.title, systemImage: $0.systemImage) }
+        guard trimmed.count >= 2, limit > 0 else { return [] }
+        return sections(for: trimmed).prefix(limit).map { section in
+            let term = trimmed.lowercased()
+            let target = section.blocks.first.flatMap { block in
+                terms[block.id]?.contains(term) == true || block.title?.localizedStandardContains(term) == true
+                    ? block : nil
+            }
+            return ArkFileGuideSearchMatch(
+                id: section.id, blockID: target?.id, title: target?.title ?? section.title, systemImage: section.systemImage
+            )
+        }
     }
 }
 
-private enum ArkFileSurvivalGuideContent {
+enum ArkFileSurvivalGuideContent {
     static let sections: [ArkFileSurvivalGuideSection] = [
         .init(
             id: "intro",
             title: "Start Here: Emergency Survival 101",
             shortTitle: "Start",
-            lede: "Fix the problem that can kill first: air and bleeding, exposure, water, then food and morale.",
+            lede: "Get to safety, call for help and check for immediate threats to life.",
             systemImage: "list.clipboard",
-            accent: Color.arkTeal,
+            accent: Color.arkInteractiveForeground,
             blocks: [
                 .danger(
                     "intro-official",
-                    "Use Official Instructions First",
+                    "Danger right now",
                     lines: [
-                        "Call emergency services for life-threatening danger, severe injury, fire, suspected stroke or heart attack, trouble breathing, or carbon monoxide symptoms.",
-                        "Follow local emergency management, health department, utility, and National Weather Service instructions during active events.",
-                        "If official guidance conflicts with this guide, use the official guidance for your location and event."
+                        "Get clear of fire, traffic, rising water, electricity or fumes before helping. Don’t enter an unsafe scene.",
+                        "For a life-threatening emergency, call 911 in the U.S. or your local emergency number. Give your exact location, callback number and what happened. Use speakerphone and follow the dispatcher.",
+                        "Check for unresponsiveness, abnormal breathing and severe bleeding. Send someone for an AED and first aid kit. Start urgent care immediately.",
+                        "No signal? Have someone signal from safety or carry a written location and needs. Continue lifesaving care. Follow current local orders for the specific hazard. A saved forecast or an older manual can be out of date."
                     ]
                 ),
                 .plain(
                     "intro-threes",
-                    "Rule of Threes",
+                    "What comes first?",
                     lines: [
-                        "3 minutes: airway, breathing, severe bleeding, icy water, or immediate violence.",
-                        "3 hours: exposure to extreme heat, cold, wind, or wet conditions.",
-                        "3 days: water, hydration, sanitation, and safe drinking-water treatment.",
-                        "3 weeks: food, calories, morale, repair, and resupply."
+                        "There’s no safe countdown for air, warmth, water or food. Treat immediate threats first.",
+                        "Prevent another injury. Get out of heat, cold or smoke. Check anyone who depends on electricity, medicine or help to move.",
+                        "Once safe, arrange clean water, sanitation, food and a way to hear updates."
                     ]
                 ),
                 .steps(
                     "intro-first-ten",
-                    "First 10 Minutes",
+                    "Once immediate threats are under control",
                     lines: [
-                        "Stop and assess fire, smoke, floodwater, structural damage, downed lines, weather, and injuries.",
-                        "Move away from the immediate hazard before organizing supplies.",
-                        "Account for people and pets, then check neighbors only if it is safe.",
-                        "Text out-of-area contacts, monitor alerts, and conserve phone battery.",
-                        "Protect water, temperature, medications, and critical documents."
+                        "Account for everyone, including children, visitors and pets. Report anyone missing and where they were last seen.",
+                        "Check whether officials say to evacuate or shelter. Avoid damaged buildings, floodwater and fallen wires.",
+                        "Send one short update with your location and plan to your out-of-area contact. Set the next check-in time.",
+                        "Check remaining medication, device battery time, safe water and shelter. Ask for help before something runs out."
                     ]
                 ),
                 .checklist(
                     "intro-timeframes",
-                    "Planning Timeframes",
+                    "Plan in stages",
                     lines: [
-                        "72 hours: go-bags, water, food, light, radio, medications, documents, and evacuation basics.",
-                        "2 weeks: shelter-in-place water and food, sanitation, heat/cooling, backup power, fuel, and neighbor plan.",
-                        "30+ days: replenishment, repair supplies, deep pantry, redundant communication, cash, skills, and recovery records."
+                        "Pack what you can carry if you must leave quickly. Include medication, water, food, a light, a radio, chargers and ID.",
+                        "At home, start with three days of supplies. Work toward two weeks if practical. Plan for power, sanitation, heat and cooling.",
+                        "Arrange backup support and ways to refill prescriptions and resupply. Leave when ordered, even if your kit is incomplete."
                     ]
                 )
             ]
         ),
         .init(
             id: "water",
-            title: "Water: Storage, Sourcing, and Purification",
+            title: "Water storage and treatment",
             shortTitle: "Water",
-            lede: "Store first, source second, treat third. Dehydration and unsafe water can turn a manageable disruption into a medical emergency.",
+            lede: "Check the advisory before treating water. Clear water can still be unsafe.",
             systemImage: "drop",
-            accent: Color.arkTeal,
+            accent: Color.arkInteractiveForeground,
             blocks: [
                 .danger(
                     "water-chemicals",
-                    "Chemical Contamination Warning",
-                    body: "Boiling, bleach, iodine, and most camping filters do not remove heavy metals, salts, fuel, pesticides, solvents, many industrial chemicals, or radiological contamination. Avoid floodwater and water with chemical odor or sheen unless authorities say it is safe."
+                    "Check the water advisory first",
+                    lines: [
+                        "Do not use means avoid all contact. Use safe bottled water for every purpose until officials clear the supply.",
+                        "Do not drink means use bottled water for drinking, cooking, ice, brushing teeth and pets. Follow local rules for washing.",
+                        "Boiling and bleach cannot fix fuel, toxic chemicals, salt or radioactive contamination. Avoid floodwater and suspicious sources even if they look clear.",
+                        "A boil-water advisory concerns germs. Use bottled water or follow “Boil water to kill germs.”"
+                    ]
                 ),
                 .checklist(
                     "water-store",
-                    "How Much to Store",
+                    "How much water to put aside",
                     lines: [
-                        "Minimum: 1 gallon per person per day, plus pets and medical needs.",
-                        "3-day target: 3 gallons per person.",
-                        "2-week target: 14 gallons per person.",
-                        "Store more for heat, pregnancy, nursing, illness, heavy work, infants, and animals."
+                        "Start with at least 1 U.S. gallon (3.8 L) per person per day for drinking and basic hygiene. This is a storage target, not a drinking goal.",
+                        "That’s 3 gallons per person for three days. Aim for 14 gallons per person for two weeks if possible.",
+                        "For pets, start with an estimate of one gallon per pet per day. Adjust for size and conditions. Large animals may need much more.",
+                        "Add extra for heat, strenuous work, illness, pregnancy, breastfeeding and medical care."
                     ]
                 ),
                 .steps(
                     "water-storage",
-                    "Safe Storage",
+                    "Store water safely",
                     lines: [
-                        "Use unopened commercial bottled water or FDA-approved food-grade containers.",
-                        "Sanitize home-filled containers, label the date, and keep them cool, dark, and away from fuel or chemicals.",
-                        "Replace home-filled water every 6 to 12 months.",
-                        "Keep containers off bare concrete and use a clean spout or utensil."
+                        "Choose unopened commercial bottled water when possible. Check the expiration date.",
+                        "For home storage, use a clean, sanitized food-grade container with a tight lid. Never reuse a container that held toxic chemicals.",
+                        "Fill with safe drinking water. Label it with the date. Store somewhere cool and dark, away from fuel and cleaners.",
+                        "Replace home-filled water every 6 months. Pour it out or use a clean spout to avoid dipping hands or cups into the supply."
                     ]
                 ),
                 .plain(
                     "water-hidden",
-                    "Hidden Water at Home",
+                    "Backup water at home",
                     lines: [
-                        "Water heater tank, if the system is not contaminated.",
-                        "Toilet tank water, not the bowl, if no chemical tablets are present.",
-                        "Water trapped in pipes, collected by opening the highest faucet and draining from the lowest.",
-                        "Ice cubes and liquid from safe canned goods."
+                        "Use ice made with safe water before the advisory, or liquid from undamaged canned fruit or vegetables.",
+                        "Treat water in household plumbing as suspect if contamination could have entered the system. Hot water tanks can scald or shock you. Ask the utility before draining one.",
+                        "Roof runoff and rain barrels can collect germs and chemicals. Keep them separate from drinking water. Use for nonfood plants or other low-contact tasks.",
+                        "Never drink pool, radiator, waterbed or floodwater. If supplies are short, ask local emergency management about distribution sites."
                     ]
                 ),
-                .checklist(
+                .steps(
                     "water-treatment",
-                    "Treatment Choices",
+                    "Boil water to kill germs",
                     lines: [
-                        "Boiling treats bacteria, viruses, and protozoa; use a rolling boil for 1 minute, or 3 minutes above 6,500 feet.",
-                        "Unscented household bleach can disinfect many clear-water emergencies when used at label or public-health dosage.",
-                        "Hollow-fiber filters handle sediment, protozoa, and bacteria, but usually not viruses or chemicals.",
-                        "Chlorine dioxide, UV, and gravity filters are useful backups when you know their limits."
+                        "If fuel, chemicals or radioactive material may be present, or officials say do not drink or do not use, switch to a safe source. Boiling will not help.",
+                        "If cloudy, let sediment settle and pour off the clearer water, or strain through a clean cloth or coffee filter.",
+                        "Bring clear water to a full rolling boil for 1 minute. Above 6,500 feet (about 2,000 m), boil for 3 minutes.",
+                        "Cool naturally, then store in a clean, sanitized container with a tight lid. Don’t add untreated ice.",
+                        "If boiling is impossible, use a labeled drinking water treatment. Check the product limits first. Bleach works poorly against some parasites. Many portable filters miss viruses. Follow local guidance."
                     ]
                 ),
                 .checklist(
                     "water-boil-advisory",
-                    "During a Boil-Water Advisory",
+                    "During a boil-water advisory",
                     lines: [
-                        "Use bottled or boiled water for drinking, brushing teeth, ice, food prep, baby formula, pet water, and rinsing produce.",
-                        "Showering is generally fine for healthy adults if no water is swallowed; sponge-bathe infants and people with open wounds.",
-                        "Wash dishes with a sanitizing dishwasher cycle, or rinse hand-washed dishes in water with a small measured amount of unscented bleach.",
-                        "Throw out ice, drinks, and uncooked food made with tap water during the advisory.",
-                        "After the all-clear, flush faucets and appliance water lines following your utility's instructions."
+                        "Use bottled or correctly boiled water for drinking, ice, cooking, brushing teeth, rinsing food and pets. Ready-to-feed infant formula is safest during water emergencies.",
+                        "Skip fridge dispensers and ice makers, even if filtered. Discard ice and uncooked foods made with suspect water.",
+                        "Follow local washing instructions. Avoid swallowing bath water. Sponge-bathe young children with safe water.",
+                        "Use disposable dishes or a dishwasher with a sanitizing cycle if your local advisory allows. Keep cleaning chemicals out of drinking water.",
+                        "Wait for the official all-clear. Follow utility instructions to flush pipes, appliances and ice makers and replace affected filters."
                     ]
                 ),
-                .info(
+                .danger(
                     "water-dehydration",
-                    "Dehydration Signs",
+                    "Dehydration and danger signs",
                     lines: [
-                        "Mild: thirst, dry mouth, dark urine, headache, fatigue.",
-                        "Moderate: dizziness, rapid heartbeat, very dark or scant urine, irritability.",
-                        "Severe: confusion, fainting, rapid breathing, sunken eyes, or no urine for 12 hours."
+                        "Confusion, fainting, no urine, rapid breathing or a racing heart can be serious. Get emergency help immediately. Call 911 in the U.S. or your local emergency number.",
+                        "If confused, very drowsy or unable to swallow, give nothing by mouth. If heat stroke is possible, start rapid cooling while help is on the way.",
+                        "Thirst, dark urine, dry mouth or dizziness can be early signs. Rest somewhere cool. If fully alert and able to swallow, take small, frequent sips of safe water.",
+                        "Seek help early for infants, fewer wet diapers, persistent vomiting or symptoms that don’t improve."
                     ]
                 )
             ]
@@ -726,116 +466,122 @@ private enum ArkFileSurvivalGuideContent {
             id: "shelter",
             title: "Shelter, Warmth, and Cooling",
             shortTitle: "Shelter",
-            lede: "Exposure can kill faster than thirst. Shelter means any barrier between people and heat, cold, wind, rain, smoke, or debris.",
+            lede: "Choose shelter based on the danger. Plan a backup if heat or cooling fails.",
             systemImage: "house",
-            accent: Color.arkWood,
+            accent: Color.arkLockedForeground,
             blocks: [
                 .checklist(
                     "shelter-hazards",
-                    "Match Shelter to Hazard",
+                    "Choose shelter for the hazard",
                     lines: [
-                        "Tornado or high wind: basement or small interior room on the lowest floor; protect head and neck.",
-                        "Flooding: evacuate early or move to higher ground; avoid basements and flooded roads.",
-                        "Wildfire or smoke: leave early when ordered; close windows and vents while preparing to go.",
-                        "Earthquake: Drop, Cover, Hold On under sturdy furniture, away from glass.",
-                        "Chemical or air hazard: follow official shelter-in-place instructions."
+                        "Tornado or destructive wind — go to a sturdy building or storm shelter. Choose a basement or small windowless room on the lowest safe level. Cover your head and neck. Avoid mobile homes and overpasses.",
+                        "Flood or storm surge — move early to high ground. Avoid basements and flooded routes. If trapped, go to the highest safe level with a way out, never a closed attic.",
+                        "Wildfire — evacuate promptly as directed. For smoke alone, stay in cleaner air with windows shut and air set to recirculate if you can stay cool.",
+                        "Earthquake indoors — drop, cover your head and neck under sturdy furniture if available, and hold on until shaking stops. Stay away from windows.",
+                        "Chemical release — follow official directions to leave or seal a room. Do not assume a basement is safe."
                     ]
                 ),
                 .steps(
                     "shelter-warm-room",
-                    "Build a Warm Room",
+                    "Stay warm during a winter outage",
                     lines: [
-                        "Choose a small interior room with few windows and enough sleeping space.",
-                        "Close unused rooms, block drafts, and hang blankets over windows or doorways.",
-                        "Put insulation under people before adding blankets over them.",
-                        "Move water, medications, light, radio, chargers, first aid, and fire extinguisher into the room.",
-                        "Keep required ventilation if using any approved fuel-burning appliance."
+                        "Never use a stove, oven, charcoal grill or generator to heat a home. Carbon monoxide can kill. If an alarm sounds, get outside and call emergency services.",
+                        "Choose a small dry room. Close unused rooms and reduce drafts without blocking vents, flues or escape routes.",
+                        "Change out of damp clothes. Add dry layers and insulation underneath as well as on top. Keep infants on a firm, flat sleep surface free of loose bedding.",
+                        "Use only indoor-rated heaters as directed. Keep space heaters 3 feet from anything that burns. Plug electric heaters directly into a wall and switch off before sleeping or leaving.",
+                        "Arrange warmer shelter early. Confusion, slurred speech or extreme drowsiness can mean hypothermia. Seek emergency care. Handle gently, replace wet clothing and warm the trunk gradually with dry layers."
                     ]
                 ),
                 .danger(
                     "shelter-carbon-monoxide",
-                    "Carbon Monoxide Safety",
-                    body: "Never bring outdoor-only fuel sources indoors: charcoal grills, propane camp stoves, gas generators, and outdoor heaters can kill in minutes. Use only appliances rated for indoor use, exactly as labeled, with required ventilation and working carbon monoxide alarms."
+                    "Carbon monoxide (CO) alarm or symptoms",
+                    lines: [
+                        "Get everyone outside into fresh air immediately. Call 911 in the U.S. or your local emergency number from outside. Stay out until responders clear the building.",
+                        "CO has no smell or color. Headache, dizziness, nausea, weakness, chest pain or confusion are warning signs, especially if several people feel sick.",
+                        "Never run a portable generator indoors or in a garage, even with doors open. Keep it outdoors more than 20 feet from buildings and openings with exhaust pointing away.",
+                        "Keep grills, camp stoves and outdoor heaters outside. Install working battery-backed CO alarms on every level and near sleeping areas."
+                    ]
                 ),
                 .checklist(
                     "shelter-cooling",
-                    "Staying Cool Without Power",
+                    "Stay cool without power",
                     lines: [
-                        "Block sun early, especially on the sunny side of the home.",
-                        "Sleep low in the building and ventilate only when outside air is cooler and safe.",
-                        "Use wet cloth on skin and airflow in dry climates; drink steadily.",
-                        "Move vulnerable people to a cooling center before confusion, fainting, or altered mental status appears."
+                        "Confusion, collapse or seizures in the heat may mean heat stroke. Call emergency services and cool immediately with cool water and wet cloths. Give nothing by mouth.",
+                        "Move early to air conditioning or a cooling center. Check on older neighbors, infants and people who need help getting there.",
+                        "Block direct sun. Open windows only if the air outside is cooler and clean. Do not rely on a fan alone in extreme heat.",
+                        "Use a cool shower or damp skin and rest. If fully alert, drink water regularly. Follow medical fluid limits."
                     ]
                 ),
                 .plain(
                     "shelter-field",
-                    "Field Shelter Basics",
+                    "Shelter outdoors",
                     lines: [
-                        "Get off the ground, out of wind, and dry before nightfall.",
-                        "Avoid dry washes, ridge tops, dead branches, falling trees, and water-flow paths.",
-                        "Reliable setups include tarp A-frame, lean-to, debris hut, snow cave, vehicle shelter, and contractor-bag emergency bivy."
+                        "Pick a dry spot sheltered from wind. Avoid flood channels, exposed ridges, unstable trees and overhead dead branches.",
+                        "Insulate yourself from the ground, change into dry layers and use a waterproof cover. Keep your face clear and maintain airflow.",
+                        "Never burn fuel in a tent or enclosed shelter. For lightning, get into a substantial building or enclosed hardtop vehicle. A tent is unsafe."
                     ]
                 )
             ]
         ),
         .init(
             id: "fire",
-            title: "Fire: Starting, Building, and Safety",
+            title: "Fire safety at home and outdoors",
             shortTitle: "Fire",
-            lede: "Fire warms, dries, purifies, cooks, signals, and steadies morale. Most failed fires fail at tinder, not ignition.",
+            lede: "Get clear of a building fire first. Outdoors, prevent a campfire from becoming a wildfire.",
             systemImage: "flame",
-            accent: Color.arkAmber,
+            accent: Color.arkLockedForeground,
             blocks: [
                 .danger(
-                    "fire-do-not",
-                    "Do Not Light a Fire If",
+                    "fire-home",
+                    "If a building is on fire",
                     lines: [
-                        "There is a burn ban, high wind, drought, dry grass, overhead branches, or no way to extinguish it.",
-                        "You are inside a tent, vehicle, garage, home, enclosed shelter, or any space without a properly vented appliance.",
-                        "Smoke, sparks, or embers would increase wildfire risk.",
-                        "You are tempted to use gasoline, aerosol sprays, plastics, treated wood, or trash."
+                        "Get out now. Use a safe exit and stairs. Stay low under smoke and close doors behind you if safe. Don’t stop for belongings.",
+                        "If a door or handle feels hot or smoke is coming in, keep the door closed. Use another way out.",
+                        "If trapped, shut the door between you and the fire. Call 911 in the U.S. or your local emergency number. Give your exact room and signal at a window.",
+                        "Meet outside and call from safety. Tell responders who may be inside. Never go back in."
+                    ]
+                ),
+                .danger(
+                    "fire-do-not",
+                    "When to skip a campfire",
+                    lines: [
+                        "Check local closures and fire restrictions before lighting anything. Skip a fire in wind, drought or dry vegetation, or if you lack water to put it out.",
+                        "Never light a fire in a tent, vehicle, garage or enclosed shelter. Carbon monoxide can kill.",
+                        "Do not use gasoline, aerosols, plastics, treated wood or trash as fuel."
                     ]
                 ),
                 .plain(
                     "fire-triangle",
-                    "Fire Triangle",
-                    lines: [
-                        "Heat: lighter, match, spark, ember, or sun lens.",
-                        "Fuel: tinder catches, kindling grows, larger fuel sustains.",
-                        "Oxygen: loose structure lets air flow; tight piles smother flame."
-                    ]
+                    "Why a fire can restart",
+                    body: "A fire needs heat, fuel and oxygen. Hot coals under soil or ashes can flare up when air reaches them. Soak and stir a wood campfire until it is completely cold."
                 ),
                 .steps(
                     "fire-one-match",
-                    "One-Match Method",
+                    "Small campfires where permitted",
                     lines: [
-                        "Clear the site to bare mineral soil or a nonflammable surface and keep water, dirt, or a shovel ready.",
-                        "Build a dry base of bark, split sticks, flat rock, or green wood if the ground is wet.",
-                        "Make a loose tinder nest and place matchstick-size kindling nearby before lighting.",
-                        "Shield from wind while keeping airflow.",
-                        "Add larger fuel only after the first kindling burns well.",
-                        "Keep the fire small enough to control and extinguish."
+                        "Use an established fire ring in a clear area away from tents, gear, brush and overhead branches. Have water and a shovel ready.",
+                        "Use a little dry tinder and loose kindling. Add small pieces of firewood only when the kindling catches.",
+                        "Keep it small and attended. Keep children and pets back. Put the fire out before sleeping, leaving or if wind picks up.",
+                        "If fire spreads, get clear and call emergency services. Report the location and stay out of its path."
                     ]
                 ),
                 .checklist(
                     "fire-fuel",
-                    "Fuel Sizes",
+                    "Before lighting",
                     lines: [
-                        "Tinder: fine, fluffy, dry fibers such as cotton, dry grass, shredded bark, paper, or wood shavings.",
-                        "Fine kindling: matchstick to pencil size.",
-                        "Kindling: pencil to thumb size.",
-                        "Fuel wood: thumb to wrist size for small survival fires."
+                        "Confirm local rules permit burning. A fire ring alone is not permission.",
+                        "Use only permitted local fuel. Keep spare wood and flammables well away.",
+                        "Set aside enough water to fully soak the fire and coals."
                     ]
                 ),
                 .steps(
                     "fire-extinguish",
-                    "Extinguish Until Cold",
+                    "Put a campfire completely out",
                     lines: [
-                        "Drown with water if available.",
-                        "Stir to expose hot material underneath.",
-                        "Add more water and stir again.",
-                        "Feel near ashes with the back of your hand before touching.",
-                        "Leave only when everything is cold; buried coals can reignite."
+                        "Pour water slowly over the wood, coals and edges of the fire ring. Stand back from steam.",
+                        "Stir the wet ashes with a shovel and expose hidden embers.",
+                        "Add more water and stir again. Check for remaining heat without touching hot coals.",
+                        "Stay until everything is cold. Never bury hot coals. This method is for a wood campfire, never a grease or electrical fire."
                     ]
                 )
             ]
@@ -844,181 +590,224 @@ private enum ArkFileSurvivalGuideContent {
             id: "medical",
             title: "Medical and First Aid",
             shortTitle: "Medical",
-            lede: "Handle minor injuries, stabilize serious ones, and know which problems justify risking travel for professional help.",
+            lede: "Check for danger first. Call 911 in the U.S. or your local emergency number. Use speakerphone so you can help while you listen.",
             systemImage: "cross.case",
-            accent: Color.arkReef,
+            accent: Color.arkInteractiveForeground,
             blocks: [
                 .warning(
                     "medical-training",
                     "Training Matters",
-                    body: "Keep a first-aid manual in the kit, but take hands-on First Aid, CPR, AED, and Stop the Bleed training before you need it. Reading is not a substitute for practice."
+                    body: "Practice first aid, CPR, using a defibrillator (AED) and bleeding control in a hands-on class. In an emergency, call for help and follow the dispatcher. You can start chest compressions without training."
                 ),
                 .danger(
                     "medical-call",
-                    "Call Emergency Services Immediately For",
+                    "Unresponsive or struggling to breathe",
                     lines: [
-                        "Trouble breathing, chest pain, stroke signs, severe allergic reaction, seizure, major trauma, suspected poisoning, or unresponsiveness.",
-                        "Severe bleeding that does not stop with firm pressure, blood spurting, amputation, or blood pooling rapidly.",
-                        "Heat stroke signs: confusion, fainting, seizure, very high body temperature, or altered mental status.",
-                        "Hypothermia signs: confusion, exhaustion, slurred speech, loss of coordination, weak pulse, or stopped shivering."
+                        "Check scene safety. Shout, tap and look for normal breathing for no more than 10 seconds. Call 911 in the U.S. or your local emergency number on speaker. Send someone for an AED and help.",
+                        "Unresponsive and not breathing normally, even if gasping? Start CPR immediately. If breathing normally but unresponsive, turn onto the side unless spine injury is suspected. Keep checking breathing.",
+                        "Severe choking? Start age-appropriate choking care below. Suspected anaphylaxis? Use their prescribed epinephrine immediately. Keep someone with them. These signs also require emergency action.",
+                        "Chest pressure, sudden weakness on one side, trouble speaking or sudden loss of balance or vision.",
+                        "Blood spurting or pooling, a major injury, severe burns or suspected carbon monoxide poisoning.",
+                        "Confusion or collapse after heat or cold exposure, a first seizure or a seizure lasting over 5 minutes."
                     ]
                 ),
                 .steps(
                     "medical-cpr",
                     "Hands-Only CPR (Adults and Teens)",
                     lines: [
-                        "For a teen or adult who collapses and is not breathing normally, call 911 or have someone call while you start.",
-                        "Place the heel of one hand on the center of the chest, other hand on top, arms straight.",
-                        "Push hard and fast: at least 2 inches deep, 100 to 120 compressions per minute, letting the chest fully recoil.",
-                        "Do not stop until help arrives, an AED is ready, or the person starts breathing.",
-                        "If trained in full CPR, give 30 compressions then 2 rescue breaths; hands-only is recommended for untrained helpers.",
-                        "Send someone for the nearest AED and follow its voice prompts as soon as it arrives."
+                        "If safe, check for a response and normal breathing. No response and no normal breathing, or only gasping? Call 911 in the U.S. or your local emergency number on speaker. Send someone for an AED.",
+                        "Start compressions now, even without training. On a firm surface, lay them on their back. Put the heel of one hand in the center of the chest and the other hand on top.",
+                        "Arms straight, press 100 to 120 times per minute, 2 to 2.4 inches (5 to 6 cm) deep. Let the chest rise fully between pushes.",
+                        "If trained, add 2 breaths every 30 pushes, especially after drowning or overdose. For a child or infant use the age-specific instructions.",
+                        "Use the AED immediately when available. Follow its prompts. Stand clear for analysis and shocks, then resume CPR as directed.",
+                        "Continue until signs of life return, help takes over, you cannot continue or it becomes unsafe."
+                    ]
+                ),
+                .steps(
+                    "medical-child-cpr",
+                    "CPR for Children and Infants",
+                    lines: [
+                        "For infants and children before puberty, excluding newborns at delivery. No response and no normal breathing? Gasping is abnormal. Call 911 in the U.S. or your local emergency number on speaker. Send someone for an AED.",
+                        "Start now. With them on their back on a firm surface, press the center of the chest one-third of its depth, 100 to 120 times a minute. Let it rise fully between pushes.",
+                        "Infant under 1 year. Press with the heel of one hand just below the nipple line, about 1½ inches (4 cm) deep.",
+                        "Child age 1 to puberty. Press with one or both hands, about 2 inches (5 cm) deep.",
+                        "If you are the only rescuer, repeat 30 pushes and 2 breaths. If unable to give breaths, keep pressing.",
+                        "Lift the chin. For babies, keep the head neutral and cover mouth and nose with your mouth. For children, tilt slightly back, pinch the nose and cover the mouth. Give each breath over 1 second until the chest rises.",
+                        "Use the AED promptly, with pediatric pads or mode for young children if available. Follow prompts. Resume CPR until signs of life return, help takes over, you cannot continue or it becomes unsafe."
                     ]
                 ),
                 .steps(
                     "medical-stroke",
                     "Stroke: Think FAST",
                     lines: [
-                        "Face: ask the person to smile; look for one side drooping.",
-                        "Arms: ask them to raise both arms; watch for one drifting down.",
-                        "Speech: ask them to repeat a simple sentence; listen for slurring or confusion.",
-                        "Time: any one sign means call 911 immediately and note the exact time symptoms started.",
-                        "Also call 911 for sudden trouble seeing, sudden trouble walking or balance, sudden numbness or weakness on one side, sudden confusion, or a sudden severe headache.",
-                        "Do not give food, drink, or medication, and do not drive them yourself if help can come to you.",
-                        "Lay them on their side if unconscious but breathing."
+                        "Call 911 in the U.S. or your local emergency number for even one sudden sign, even if it goes away. Ask for an ambulance.",
+                        "Face, arms, speech. Is the smile uneven? Does one arm drift down when both are raised? Is speech slurred or hard to understand?",
+                        "Also watch for sudden loss of balance or vision, one-sided numbness or weakness, confusion or an intense unexplained headache.",
+                        "Time matters. Note when symptoms began or when they were last known to be well. Stay with them and watch their breathing.",
+                        "Avoid food, drink and medicine, including aspirin, unless emergency professionals direct you. If unresponsive and not breathing normally, start CPR."
                     ]
                 ),
                 .steps(
                     "medical-heart-attack",
                     "Heart Attack",
                     lines: [
-                        "Warning signs: chest pressure or squeezing lasting more than a few minutes, pain spreading to the arm, jaw, neck, or back, shortness of breath, nausea, or a cold sweat. Women often feel fatigue, nausea, and back or jaw pain more than chest pain.",
-                        "Call 911 first; do not wait to see if it passes and do not drive yourself.",
-                        "Stop all activity and sit or lie down with the head and shoulders raised.",
-                        "After calling 911, follow dispatcher or clinician guidance about aspirin; do not take it if allergic, at risk of bleeding, or told by a doctor to avoid aspirin.",
-                        "Loosen tight clothing and stay with them.",
-                        "If they become unresponsive and stop breathing normally, start CPR."
+                        "Suspect a heart attack? Call 911 in the U.S. or your local emergency number immediately, even if symptoms come and go. Ask for an ambulance. Do not drive yourself.",
+                        "Chest pain, pressure or discomfort is the most common symptom in both women and men.",
+                        "Shortness of breath, arm, jaw or back pain, cold sweat, nausea, lightheadedness or unusual fatigue can occur with or without chest pain.",
+                        "Stop activity. Rest in a comfortable position. Follow the dispatcher's advice about aspirin. Stay with the person and have someone bring an AED.",
+                        "If unresponsive and not breathing normally (including gasping), start CPR at once and use the AED as directed."
                     ]
                 ),
                 .steps(
                     "medical-scene",
                     "Life Threats First",
                     lines: [
-                        "Check scene safety: fire, traffic, electricity, gas, floodwater, violence, unstable debris.",
-                        "Check responsiveness and breathing; call 911 and start CPR if trained.",
-                        "Control severe bleeding with direct pressure, packing, then tourniquet if trained.",
-                        "Look for trouble breathing, chest injury, smoke inhalation, or allergic reaction.",
-                        "Treat shock and exposure by keeping the person still, warm, dry, and reassured."
+                        "Stay clear of traffic, fire, electrical lines, fumes, floodwater and other hazards.",
+                        "Shout and tap gently. Check breathing and look for life-threatening bleeding for no more than 10 seconds. For any life threat, call 911 in the U.S. or your local emergency number on speaker.",
+                        "No response and no normal breathing? Gasping is abnormal. Start CPR immediately. Send someone for an AED and follow its prompts.",
+                        "Apply firm pressure at once to stop severe bleeding. Have a second helper control bleeding while you give CPR if needed.",
+                        "Stay with them and keep checking breathing. Avoid moving someone with a possible spine injury unless needed for safety, CPR or other lifesaving care."
                     ]
                 ),
                 .steps(
                     "medical-bleeding",
                     "Bleeding Control",
                     lines: [
-                        "Apply direct pressure with both hands and body weight for 5 to 10 minutes without peeking.",
-                        "Pack deep wounds with gauze or clean cloth while pressing firmly.",
-                        "Use a tourniquet for life-threatening limb bleeding when pressure and packing fail or bleeding is immediately catastrophic.",
-                        "Record tourniquet time and get professional care as soon as possible."
+                        "Blood spurting, flowing continuously or pooling? Press directly on the wound or around any embedded object now and call 911 in the U.S. or your local emergency number on speaker. Ask someone nearby to help.",
+                        "Find where the blood is coming from. Use gloves if available. Lay gauze or a clean folded shirt directly over the source. Press firmly with the heel of your hand against a firm surface. Leave embedded objects in place and press on either side.",
+                        "Hold steady pressure until bleeding stops, a tourniquet controls it or someone takes over. Don’t lift to check. Have a helper take over without a gap in pressure if you tire.",
+                        "For life-threatening arm or leg bleeding, use a commercial tourniquet promptly if trained. Follow its instructions and tighten until bleeding stops. Note the time. Never loosen or remove it yourself.",
+                        "Only pack wounds if trained, for suitable sites such as the groin or shoulder, or a limb without a tourniquet. Keep firm pressure on the packing.",
+                        "Blood soaking through during pressure? Keep the first pad in place and maintain pressure. If needed use one extra pad on top. Replace only that upper pad. Don’t build a stack.",
+                        "After control with pressure alone, secure the pad with a bandage if available. Compare warmth, color and feeling in fingers or toes before and after securing. If bleeding restarts remove the outer bandage, leave the original pad and press again. Never loosen a tourniquet.",
+                        "Pale, cool skin, rapid breathing, dizziness or confusion can mean shock. Keep them still, warm and under observation. No food or drink. Check breathing. Start CPR if unresponsive and not breathing normally.",
+                        "Urgent evacuation is still needed. Keep pressure going as needed. Have someone signal your position or seek safe transport. Pass on what happened, changes in alertness and the time of any tourniquet."
                     ]
                 ),
-                .steps(
+                .checklist(
                     "medical-burns",
                     "Burns",
                     lines: [
-                        "Stop the burning: remove the person from the source and smother flames.",
-                        "Cool the burn under cool running water for at least 10 minutes. Never use ice, butter, or ointments on serious burns.",
-                        "Remove rings, watches, and tight clothing near the burn before swelling starts; do not pull off stuck fabric.",
-                        "Cover loosely with a sterile non-stick dressing or clean cloth.",
-                        "Get professional care for burns larger than the person's palm, on the face, hands, feet, or genitals, from chemicals or electricity, or with any breathing trouble."
+                        "Call 911 in the U.S. or your local emergency number for chemical, electrical, deep or large burns, breathing trouble, burns to the face, hands, feet, joints or groin, or burns in very young or older people.",
+                        "Electrical injury — stay back until the power is safely disconnected. Keep clear of fallen lines. Once safe, check for a response and normal breathing. If unresponsive and not breathing normally, start CPR and use an AED as soon as possible.",
+                        "Only after lifesaving care, cool an electrical burn with clean, cool running water for at least 15 minutes. Even a small mark can hide internal injury.",
+                        "For chemicals, protect yourself. Remove contaminated clothing safely. Brush dry powder off with gloves or a cloth before flushing with clean water for at least 15 minutes. For eyes, keep rinsing until help arrives.",
+                        "For a heat burn, stop the burning safely. Remove nearby jewelry and loose clothing. Leave stuck fabric in place. Aim for 20 minutes of clean, cool running water on the burn. Keep the rest of the person warm.",
+                        "Cover a heat burn loosely with a clean nonstick dressing. Avoid ice, butter and creams. Leave blisters intact."
                     ]
                 ),
-                .steps(
+                .checklist(
                     "medical-choking",
                     "Choking",
                     lines: [
-                        "If the person can cough or speak, encourage forceful coughing and stay with them.",
-                        "If they cannot breathe, give 5 firm back blows between the shoulder blades with the heel of your hand.",
-                        "If not relieved, give 5 abdominal thrusts just above the navel; alternate 5 and 5.",
-                        "Use chest thrusts instead of abdominal thrusts for pregnant or larger-bodied people.",
-                        "For infants under 1 year: 5 back blows, then 5 chest thrusts with two fingers; never abdominal thrusts.",
-                        "If the person becomes unresponsive, call 911 and start CPR if trained."
+                        "Weak or absent cough, or unable to speak, cry or breathe? Call 911 in the U.S. or your local emergency number on speaker. Act now. If coughing strongly and breathing, encourage coughing and watch instead.",
+                        "Infant under 1 year. Never use abdominal thrusts. Hold the infant face down on your forearm. Support the jaw with the head lower than the chest. Give 5 firm blows between shoulder blades with the heel of your hand.",
+                        "If still choking, turn the infant face up, head still lower. Give 5 quick chest thrusts with the heel of one hand on the breastbone just below the nipple line.",
+                        "Adult or child age 1 or older. Lean them forward. Give 5 firm blows between shoulder blades with the heel of your hand. If still choking, stand or kneel behind them. Place your fist just above their navel, thumb side in. Grasp it with your other hand and thrust inward and upward 5 times.",
+                        "In late pregnancy or if you cannot reach around the abdomen, substitute chest thrusts. Pull straight back at the center of the breastbone.",
+                        "Repeat the appropriate sets of 5 until clear or unresponsive. If unresponsive, start CPR with chest compressions on a firm surface. Before breaths remove only visible objects. Never sweep blindly. After choking clears monitor breathing and seek assessment."
                     ]
                 ),
                 .steps(
                     "medical-anaphylaxis",
                     "Severe Allergic Reaction",
                     lines: [
-                        "Watch for trouble breathing, swelling of the face or tongue, widespread hives with dizziness, or vomiting after an exposure.",
-                        "Use an epinephrine auto-injector immediately in the outer mid-thigh; it can go through clothing.",
-                        "Call 911 even if symptoms improve; reactions can return hours later.",
-                        "If symptoms do not improve in 5 to 15 minutes and a second injector is available, give a second dose.",
-                        "Lay the person flat with legs raised; let them sit up if breathing is hard. Antihistamines do not replace epinephrine."
+                        "Suspect anaphylaxis with sudden trouble breathing, a tight throat, tongue swelling or faintness after a possible allergy trigger. It can happen without hives.",
+                        "Use their prescribed epinephrine immediately as directed and call 911 in the U.S. or your local emergency number, even if they improve. Without epinephrine, seek immediate evacuation, position as below and watch breathing continuously.",
+                        "For an auto-injector such as EpiPen, follow the device instructions for the outer thigh. Antihistamines cannot replace epinephrine.",
+                        "Have them lie flat. If breathing is hard, help them sit with legs extended. Turn them on their side if vomiting. Prevent standing or walking.",
+                        "If symptoms persist or return, follow their action plan and product instructions for repeat treatment. Stay with them. Start CPR if unresponsive and not breathing normally."
+                    ]
+                ),
+                .steps(
+                    "medical-seizure",
+                    "Seizures",
+                    lines: [
+                        "Time the seizure. Call 911 in the U.S. or your local emergency number for a first seizure, one lasting over 5 minutes, another soon after, injury, choking, breathing trouble or trouble waking.",
+                        "Also call for a seizure in water, during pregnancy, in a baby under 6 months or with diabetes and loss of consciousness.",
+                        "Clear nearby hazards. Cushion the head, gently turn them onto their side if possible and stay with them. Never restrain them or put anything in their mouth.",
+                        "Once shaking stops, check breathing. If unresponsive and not breathing normally, start CPR. Wait until fully alert before offering food or water."
+                    ]
+                ),
+                .steps(
+                    "medical-overdose",
+                    "Suspected Opioid Overdose",
+                    lines: [
+                        "Cannot wake them? Hearing gurgling sounds or noticing slow or stopped breathing? Call 911 in the U.S. or your local emergency number on speaker. Send someone for naloxone and an AED.",
+                        "If unresponsive and not breathing normally, start CPR with breaths immediately. If you cannot give breaths, give continuous chest compressions. Use the AED as directed.",
+                        "Give naloxone (Narcan) as directed if available. Follow the label for any repeat dose. Never delay CPR or the emergency call while getting or waiting for naloxone.",
+                        "If breathing normally but still drowsy, roll them onto their side. Stay and watch their breathing until help takes over. Symptoms can return."
+                    ]
+                ),
+                .steps(
+                    "medical-drowning",
+                    "Drowning",
+                    lines: [
+                        "Alert a lifeguard and call 911 in the U.S. or your local emergency number. Reach from safety with a pole or throw something that floats. Leave water rescue to trained rescuers.",
+                        "Once out of the water, if unresponsive and not breathing normally, start CPR immediately. Breaths are especially important after drowning.",
+                        "If trained, give 2 rescue breaths first. As a lone rescuer, repeat 30 chest compressions and 2 breaths. If you cannot give breaths, give continuous compressions.",
+                        "Start CPR before using an AED. Once clear of water, dry the chest for the pads, follow prompts and resume CPR promptly.",
+                        "Keep watching their breathing. Anyone who needed rescue breaths or CPR needs hospital evaluation even if they seem well."
                     ]
                 ),
                 .steps(
                     "medical-splint",
                     "Splinting a Suspected Break",
                     lines: [
-                        "Check feeling, warmth, and color beyond the injury before and after splinting.",
-                        "Splint the limb in the position found; do not try to straighten it.",
-                        "Immobilize the joint above and the joint below the injury with a rigid item and padding.",
-                        "Tie snugly away from the injury itself, but never tight enough to cut off circulation.",
-                        "Recheck fingers or toes for numbness or color change every 15 minutes and loosen if needed."
+                        "Get medical care for a suspected fracture. Call 911 in the U.S. or your local emergency number for an open wound, deformity, cold or numb limb, major trauma or if moving them is unsafe.",
+                        "Control bleeding around any exposed bone and cover wounds. Support the limb where it lies with rolled clothing on either side. Keep the limb still as found. Never straighten it or push bone back in.",
+                        "If trained and splinting is needed, pad the support. Include the joints above and below the break. Tie away from the injury.",
+                        "Check fingers or toes for warmth, color and feeling before splinting and often afterward. Loosen splint ties if they restrict circulation."
                     ]
                 ),
                 .steps(
                     "medical-hypothermia",
                     "Rewarming Hypothermia",
                     lines: [
-                        "Move the person to warm, dry shelter and handle them gently.",
-                        "Remove wet clothing and wrap in dry layers, covering the head and neck.",
-                        "Warm the center of the body first: chest, neck, and groin, using dry warm compresses or skin-to-skin contact under blankets.",
-                        "Give warm, sweet, non-alcoholic drinks only if the person is fully alert and can swallow.",
-                        "Do not rub arms or legs or use direct high heat. If the person is confused, has stopped shivering, or is unresponsive, call 911."
+                        "After cold or wet exposure, confusion, clumsy hands, slurred speech, drowsiness or shivering that stops can mean hypothermia. Call 911 in the U.S. or your local emergency number immediately.",
+                        "Handle gently. Shelter from wind, remove wet clothes and wrap in dry layers, covering the head and neck but keeping the face clear.",
+                        "Warm the trunk gradually under dry blankets. Avoid rubbing, direct high heat or a hot bath.",
+                        "Offer warm nonalcoholic drinks only if fully alert and able to swallow. If unresponsive and not breathing normally, start CPR and keep warming."
                     ]
                 ),
                 .steps(
                     "medical-heat-stroke",
                     "Cooling Heat Stroke",
                     lines: [
-                        "Heat stroke is an emergency: confusion, fainting, or very high body temperature means call 911 first.",
-                        "Move the person to shade or the coolest space available and remove extra clothing.",
-                        "Cool aggressively: immerse in cool water if possible, or soak skin and fan constantly, with cold packs at neck, armpits, and groin.",
-                        "Do not give fluids to anyone confused or unresponsive.",
-                        "For heat exhaustion without confusion: cool place, sips of water, loose clothing; get help if symptoms worsen or last more than an hour."
+                        "Confusion, slurred speech, seizure or collapse in heat? Call 911 in the U.S. or your local emergency number immediately. Sweating does not rule out heat stroke.",
+                        "Start cooling now. Move to shade or a cooler area, remove excess clothing and stay with them.",
+                        "Immerse in cold water only if you can keep the head safely above water and monitor breathing. Otherwise soak the skin with cool water and fan continuously.",
+                        "Give nothing to drink for suspected heat stroke. If unresponsive and not breathing normally, start CPR on a firm surface out of water.",
+                        "For heat exhaustion with normal alertness, rest in a cool place, use wet cloths and sip water if able to swallow. Get urgent help for vomiting, worsening symptoms or failure to improve."
                     ]
                 ),
                 .danger(
                     "medical-poisoning",
                     "Poisoning",
                     lines: [
-                        "US Poison Control: 1-800-222-1222, available 24 hours. Write this number on paper in your kit.",
-                        "Do not induce vomiting or give food, drink, or activated charcoal unless Poison Control or 911 tells you to.",
-                        "Chemical on skin: remove contaminated clothing and rinse skin with running water for 15 to 20 minutes.",
-                        "Chemical in eye: rinse the open eye with lukewarm water for at least 15 minutes.",
-                        "Suspected carbon monoxide: get everyone to fresh air immediately and call 911."
+                        "For collapse, seizure, trouble breathing or inability to wake, call 911 in the U.S. or your local emergency number now. If unresponsive and not breathing normally, start CPR when safe.",
+                        "For fumes, move to fresh air immediately without entering danger. For suspected carbon monoxide, get outside, call emergency services and stay out until cleared.",
+                        "For skin exposure, protect yourself, remove contaminated clothing and brush off dry powder safely. Rinse exposed skin or eyes immediately with running water for 15 to 20 minutes. Remove contact lenses if possible.",
+                        "Call U.S. Poison Control at 1-800-222-1222 or your local poison center right away. Have the container nearby. Do not wait for symptoms or induce vomiting. Ask for substance-specific advice before trying remedies."
                     ]
                 ),
                 .checklist(
                     "medical-continuity",
                     "Medication Continuity",
                     lines: [
-                        "Keep at least a 7-day buffer of critical prescriptions; 30 days is better where refill rules allow.",
-                        "Photograph every prescription label and keep a paper medication list with doses and prescriber contacts.",
-                        "Refrigerated medications: move to a cooler with ice packs, avoid direct contact with ice, and do not let them freeze.",
-                        "Most insulin can be used at room temperature for up to 28 days when refrigeration fails; check the maker's guidance and replace as soon as possible.",
-                        "Many states allow emergency pharmacy refills during declared disasters; ask the pharmacist.",
-                        "Never share prescription medication between people, even in an emergency."
+                        "Write a paper log with medicine, strength, remaining doses and time last taken. Keep labels and packaging with you. Check the exact product’s storage and missed-dose instructions.",
+                        "Carry a paper list of medicines, doses, schedules, allergies, pharmacy and prescriber contacts. Keep copies of labels dry.",
+                        "Plan how to store each medicine during an outage. Insulin storage limits vary. Record the product's temperature limits and time outside refrigeration. Never use frozen insulin.",
+                        "If storage limits were exceeded or a medicine was exposed to floodwater, contact a pharmacist or clinician promptly for advice and replacement. Ask before changing or stopping treatment."
                     ]
                 ),
                 .checklist(
                     "medical-kit",
                     "First Aid Kit Core",
                     lines: [
-                        "Gloves, absorbent dressings, sterile gauze, roller gauze, tape, elastic wrap, pressure bandage.",
-                        "Tourniquet and hemostatic gauze if trained.",
-                        "Acetaminophen, ibuprofen, aspirin, diphenhydramine, loperamide, oral rehydration salts, and prescription buffer.",
-                        "Trauma shears, tweezers, thermometer, CPR mask, splints, triangular bandages, headlamp, marker, and first-aid booklet."
+                        "Pack nonlatex gloves, gauze, absorbent dressings, bandages, tape, an emergency blanket and a breathing barrier.",
+                        "Include tweezers, a thermometer, a flashlight, emergency contacts, a first aid guide and personal medicines recommended by your clinician.",
+                        "Add a commercial tourniquet and bleeding-control gauze if trained. Check dates regularly and replace used or expired items."
                     ]
                 )
             ]
@@ -1027,99 +816,102 @@ private enum ArkFileSurvivalGuideContent {
             id: "sanitation",
             title: "Sanitation, Hygiene, and Waste",
             shortTitle: "Sanitation",
-            lede: "Bad sanitation can turn an outage into a disease problem. Keep clean water, food, wounds, and sleeping areas separated from waste.",
+            lede: "Keep clean supplies separate from waste. Follow local sewer and disposal instructions.",
             systemImage: "sparkles",
-            accent: Color.arkTeal,
+            accent: Color.arkInteractiveForeground,
             blocks: [
-                .steps(
+                .checklist(
                     "sanitation-priorities",
-                    "Sanitation Priorities",
+                    "Keep germs away from hands, food and water",
                     lines: [
-                        "Separate clean and dirty zones.",
-                        "Wash hands with safe water and soap after toilet use, cleanup, animal contact, and before food or wound care.",
-                        "Control toilet waste with bucket toilet, portable toilet, or lined household toilet only if sewer guidance allows.",
-                        "Double-bag contaminated trash and keep animals and insects out.",
-                        "Clean dirt and organic matter first, then disinfect."
+                        "Scrub hands with soap and clean water for 20 seconds. Wash after using the toilet, changing diapers, touching animals or cleaning up, and before food or wound care.",
+                        "If soap and water are unavailable, use sanitizer with at least 60% alcohol. Wash as soon as possible, especially for visible dirt or chemical exposure.",
+                        "Separate food, drinking water and bedding from waste. Use covered containers and keep insects and animals out.",
+                        "Clean off dirt first, then disinfect as the product label directs."
                     ]
                 ),
                 .steps(
                     "sanitation-toilet",
-                    "Emergency Toilet Setup",
+                    "If toilets cannot flush",
                     lines: [
-                        "Use a sturdy 5-gallon bucket or portable toilet with tight lid.",
-                        "Line with heavy trash bags; double-bag if thin.",
-                        "Cover each use with absorbent material such as cat litter, sawdust, shredded paper, soil, or commercial toilet media.",
-                        "When partly full, tie securely and store in a sealed outdoor container until local disposal guidance is available."
+                        "If sewage backs up or the sewer may be damaged, stop flushing. Follow local sanitation instructions.",
+                        "Use a portable toilet or a sturdy bucket with a secure lid. Line the bucket with a heavy-duty bag and cover waste with dry absorbent material after each use.",
+                        "Before the bag gets heavy, tie it closed and place it in a second bag. Store securely in a lidded container away from food, water, children and animals.",
+                        "Wash hands each time. Follow local waste collection rules. Never dump waste into drains or waterways."
                     ]
                 ),
-                .warning(
+                .danger(
                     "sanitation-bleach",
-                    "Bleach Safety",
+                    "Bleach for cleaning surfaces",
                     lines: [
-                        "Never mix bleach with ammonia, vinegar, acids, toilet cleaners, or other chemicals.",
-                        "Use ventilation, gloves, and eye protection.",
-                        "Label mixed solutions and keep them away from children, pets, food, and drinking-water containers."
+                        "Never mix bleach with ammonia, vinegar, toilet cleaner or any other cleaner. If fumes form, leave for fresh air and call for help.",
+                        "Ventilate the area and use the protection, dilution and wet contact time on the label. Clean surfaces before disinfecting.",
+                        "Label solutions and keep them away from children, pets and food. Never use surface-cleaning mixtures or containers for drinking water."
                     ]
                 ),
                 .danger(
                     "sanitation-flood",
-                    "Floodwater and Sewage",
-                    body: "Assume floodwater contains sewage, chemicals, sharp debris, fuel, and electrical hazards. Wash skin with safe water and soap after contact, clean and cover wounds, and seek care for infection, punctures, fever, or tetanus concerns."
+                    "Floodwater and sewage",
+                    lines: [
+                        "Stay out of floodwater. Electricity, moving water, sewage, sharp debris and chemicals may be hidden. Keep children and pets away.",
+                        "After contact, wash skin with soap and safe water. Clean wounds and cover with clean waterproof dressings.",
+                        "Seek care promptly for punctures, contaminated wounds, spreading redness, swelling or fever. Ask whether you need a tetanus shot."
+                    ]
                 )
             ]
         ),
         .init(
             id: "food",
-            title: "Food: Storage, Cooking, and Finding Calories",
+            title: "Food storage, cooking and outages",
             shortTitle: "Food",
-            lede: "Food can wait longer than water, but weak thinking, cold stress, and low morale arrive early. Build food in layers.",
+            lede: "Start with meals you can use without refrigeration, cooking or extra water.",
             systemImage: "takeoutbag.and.cup.and.straw",
-            accent: Color.arkAmber,
+            accent: Color.arkLockedForeground,
             blocks: [
                 .checklist(
                     "food-store",
-                    "What to Store",
+                    "Meals you can use without power",
                     lines: [
-                        "Ready-to-eat food for go-bags and evacuation.",
-                        "Two weeks of shelf-stable meals your household already eats.",
-                        "Low-water staples: rice, oats, pasta, dry beans, lentils, peanut butter, canned meat, soup, vegetables, and fruit.",
-                        "Special-diet food for allergies, diabetes, infants, hypertension, pets, and prescription supplements.",
-                        "Manual can openers, seasonings, coffee/tea, and morale foods."
+                        "Start with three days of familiar, ready-to-eat food. Build toward two weeks at home if possible.",
+                        "Choose shelf-stable foods such as canned beans, fish, fruit, nut or seed butter and crackers that meet household needs. Pack a manual can opener.",
+                        "Dry beans, rice and pasta need safe water, fuel and cooking time. Budget for those separately.",
+                        "Include allergy-safe options, prescribed diets, infant feeding supplies and food for pets."
                     ]
                 ),
-                .steps(
+                .checklist(
                     "food-rotation",
-                    "Storage and Rotation",
+                    "Storage and rotation",
                     lines: [
-                        "Store cool, dry, dark, and pest-protected.",
-                        "Use first-in-first-out rotation and mark dates.",
-                        "Discard bulging, leaking, deeply dented, badly rusted, or foul cans.",
-                        "Do not use food containers that contacted floodwater unless official guidance says they can be cleaned."
+                        "Store food in a cool, dry, pest-resistant place. Rotate older stock first. Follow infant formula use-by dates.",
+                        "Discard bulging, leaking, badly rusted or deeply dented cans without tasting. Never open a swollen container to check it.",
+                        "Discard food, formula and non-waterproof packaging that touched floodwater. Only salvage undamaged sealed commercial cans or retort pouches under official cleaning instructions."
                     ]
                 ),
                 .danger(
                     "food-cooking",
-                    "Cooking Without Power",
-                    body: "Charcoal, propane, gas, and kerosene combustion is for outdoors only, well away from windows and intake vents. Carbon monoxide is odorless and can kill."
-                ),
-                .checklist(
-                    "food-safety",
-                    "Power-Outage Food Safety",
+                    "Cooking without power",
                     lines: [
-                        "Keep refrigerator and freezer doors closed.",
-                        "A closed refrigerator stays safe about 4 hours; a full freezer about 48 hours; a half-full freezer about 24 hours.",
-                        "Never taste food to judge safety.",
-                        "Discard perishables held above 40 degrees F for more than 2 hours."
+                        "Start with foods that need no cooking. Keep grills and portable camp stoves outdoors away from buildings, openings and vents. Never use them inside a home, tent, garage or vehicle.",
+                        "Keep raw meat separate from ready-to-eat food. Use safe water and a food thermometer. If you cannot cook safely, choose a shelf-stable alternative."
+                    ]
+                ),
+                .warning(
+                    "food-safety",
+                    "Food during a power outage",
+                    lines: [
+                        "Keep doors shut. A refrigerator may stay cold for up to 4 hours. A full freezer may hold temperature for about 48 hours, a half-full one about 24. These are estimates.",
+                        "Move refrigerated perishables to ice or a cooler at 40°F (4°C) or colder before they warm up. After 4 hours without power, discard refrigerated perishables unless kept safely cold.",
+                        "Discard perishable food held above 40°F for 2 hours or more, or left out for 1 hour in heat above 90°F (32°C). Don’t taste food to check it.",
+                        "Most frozen food with ice crystals or still at 40°F or below can be refrozen. Discard thawed ice cream. When in doubt, throw it out."
                     ]
                 ),
                 .warning(
                     "food-wild",
-                    "Finding Food Outside Storage",
+                    "When food runs low",
                     lines: [
-                        "Foraging requires confident identification; if you are not 100 percent sure, do not eat it.",
-                        "Fishing often yields the most calories for the least equipment when safe water is available.",
-                        "Trapping and hunting are regulated; follow local law outside true survival emergencies.",
-                        "Preserve meat and produce quickly with safe drying, smoking, salting, fermenting, root cellaring, or tested canning methods."
+                        "Set aside food for allergies, special diets and infants first. Count ready-to-eat portions separately from food needing water or heat. Use the oldest safe packages first. Seek a resupply route while you still have reserves.",
+                        "Do not rely on a picture or app to decide if a wild plant or mushroom is edible. Cooking may not remove toxins.",
+                        "Check fishing and harvest advisories after floods or spills. Don’t improvise canning, drying or smoking as a substitute for refrigeration."
                     ]
                 )
             ]
@@ -1128,49 +920,47 @@ private enum ArkFileSurvivalGuideContent {
             id: "power",
             title: "Power, Light, and Communication",
             shortTitle: "Power",
-            lede: "Prioritize life-sustaining equipment, information, safe light, refrigerated medication, and temperature safety before comfort loads.",
+            lede: "Plan for medical equipment and temperature control before the battery runs out.",
             systemImage: "bolt",
-            accent: Color.arkTeal,
+            accent: Color.arkInteractiveForeground,
             blocks: [
-                .steps(
+                .checklist(
                     "power-priority",
-                    "Power Priority Order",
+                    "If essential equipment loses power",
                     lines: [
-                        "Medical devices and refrigerated medication.",
-                        "Communication: phone, radio, chargers, backup battery, written contacts.",
-                        "Safety: LED light, carbon monoxide alarms, smoke alarms, sump or well pump when relevant.",
-                        "Food and medication preservation.",
-                        "Heat or cooling only when indoor temperature becomes hazardous."
+                        "Switch to the prescribed backup plan for life-support or medical devices. If someone is at risk, call emergency services immediately.",
+                        "Check battery time and contact the device supplier or care team. Arrange transport to a powered location before backup runs out.",
+                        "Ask a pharmacist about temperature-sensitive medicines. Keep medicines from freezing or touching ice unless specifically directed.",
+                        "Keep smoke and carbon monoxide alarms working. Reserve power for communication, safe light and critical heating or cooling."
                     ]
                 ),
                 .checklist(
                     "power-lighting",
-                    "Lighting",
+                    "Light during outages",
                     lines: [
-                        "Use LED flashlights, headlamps, battery lanterns, chemical lights, and solar or hand-crank lights.",
-                        "Store lights where people can reach them in the dark: bedrooms, kitchen, exits, vehicle, and go-bags.",
-                        "Avoid candles when possible; if used, keep them away from children, pets, curtains, and anything that can tip."
+                        "Use flashlights, headlamps or battery lanterns. Keep spare batteries with them.",
+                        "Put lights by beds, exits and stairs and in the car and go-bag.",
+                        "Avoid candles and open flames, especially around medical oxygen. If you suspect a gas leak, leave without operating switches or phones."
                     ]
                 ),
                 .danger(
                     "power-generator",
-                    "Generator Safety",
+                    "Portable generator safety",
                     lines: [
-                        "Run generators outdoors only, at least 20 feet from doors, windows, vents, garages, and crawlspaces.",
-                        "Point exhaust away from buildings and neighbors.",
-                        "Never run a generator in a home, basement, garage, shed, porch, carport, or near an open window.",
-                        "Use battery-powered carbon monoxide alarms on every level and near sleeping areas.",
-                        "Never backfeed through a wall outlet."
+                        "Run outdoors only, more than 20 feet from buildings, doors, windows and vents. Direct exhaust away from people and buildings. Never use a garage, carport, porch or shed.",
+                        "Use working battery-backed carbon monoxide alarms on every level and near sleeping areas. If an alarm sounds or anyone feels dizzy, weak or sick, get outside and call emergency services.",
+                        "Keep equipment dry. Use correctly rated outdoor cords. Never connect a generator to a wall outlet. Home wiring needs an electrician-installed transfer system.",
+                        "Shut down and let it cool before refueling. Store fuel in approved containers outside living areas, away from ignition sources."
                     ]
                 ),
-                .checklist(
+                .steps(
                     "power-triage",
-                    "Limited Power Triage",
+                    "Make limited power last",
                     lines: [
-                        "Write every device on paper with watts and hours needed.",
-                        "Separate must-run from nice-to-run.",
-                        "Run loads in shifts instead of everything at once.",
-                        "Keep one battery bank reserved for emergency communication."
+                        "Protect essential medical equipment first. Leave for a powered location before backup runs out. Call for emergency help if failure puts anyone at risk.",
+                        "Write down running watts, startup watts and hours needed. Check the supply’s output rating and usable battery capacity separately.",
+                        "Stagger nonessential loads only. Reserve a charged battery for emergency contact.",
+                        "Use portable generators outdoors only, more than 20 feet from buildings and openings, exhaust pointing away. Never backfeed through a wall outlet."
                     ]
                 )
             ]
@@ -1179,50 +969,45 @@ private enum ArkFileSurvivalGuideContent {
             id: "communications",
             title: "Alerts, Communication, and Information",
             shortTitle: "Comms",
-            lede: "Good information changes survival decisions. Plan for alerts, check-ins, local broadcasts, and rumor control before networks fail.",
+            lede: "Use more than one source of current local instructions and keep a paper contact list.",
             systemImage: "radio",
-            accent: Color.arkReef,
+            accent: Color.arkInteractiveForeground,
             blocks: [
                 .checklist(
                     "comms-alerts",
-                    "Redundant Alert Sources",
+                    "Get current alerts",
                     lines: [
-                        "Wireless Emergency Alerts on compatible phones.",
-                        "NOAA Weather Radio with batteries and correct station setup.",
-                        "County or city emergency alerts registered before hazard season.",
-                        "AM/FM radio for broad local information.",
-                        "Trusted neighbors for observed local conditions."
+                        "Enable Wireless Emergency Alerts on a compatible phone. Register for local warnings and check your evacuation zone.",
+                        "Keep a battery-powered NOAA Weather Radio tuned to a local station. Keep AM/FM radio and spare batteries as backups.",
+                        "Saved weather shows what was known when it was saved. No alert on screen does not mean conditions are safe.",
+                        "Check the issue time, affected area and official instructions. Confirm an all-clear before returning."
                     ]
                 ),
-                .steps(
+                .checklist(
                     "comms-plan",
-                    "Household Communication Plan",
+                    "If calls won’t go through",
                     lines: [
-                        "Choose one out-of-area contact.",
-                        "Write critical numbers on paper: household, neighbors, doctors, pharmacy, school/work, vet, insurance, utilities, shelters.",
-                        "Text first and keep messages short: location, status, next action.",
-                        "Choose meeting places near home, outside the neighborhood, and outside town.",
-                        "Keep paper copies in wallets, go-bags, vehicles, and with caregivers or schools."
+                        "For immediate danger, call the local emergency number first. In the U.S., text 911 only if you cannot call and local service supports it. If it fails, try another way to reach help.",
+                        "For family updates, text one out-of-area contact. Include your location, who is safe, what you need and when you’ll check in again.",
+                        "Pick meeting spots near home and outside the neighborhood. Give caregivers, schools and family paper copies of key numbers and the plan."
                     ]
                 ),
-                .info(
+                .plain(
                     "comms-noaa",
-                    "NOAA Weather Radio Frequencies",
+                    "NOAA Weather Radio in the U.S.",
                     lines: [
-                        "All seven US channels: 162.400, 162.425, 162.450, 162.475, 162.500, 162.525, and 162.550 MHz.",
-                        "Program your local station and county SAME alert code before hazard season; keep the list on paper with the radio.",
-                        "Scan the seven frequencies in order if you do not know the local channel; most areas receive at least one.",
-                        "Keep spare batteries with the radio, and test it monthly."
+                        "Use a weather-band receiver. Ordinary AM/FM radios generally cannot tune these channels.",
+                        "Scan 162.400, 162.425, 162.450, 162.475, 162.500, 162.525 and 162.550 MHz. Choose a clear local station covering your area.",
+                        "Program your county’s SAME alert code on compatible receivers. Test reception where you’ll use it. Keep fresh batteries and a backup alert source."
                     ]
                 ),
-                .info(
+                .checklist(
                     "comms-rumors",
-                    "Rumor Control",
+                    "Verify before sharing",
                     lines: [
-                        "Trust official alerts for evacuation, water safety, shelter locations, road closures, and all-clear notices.",
-                        "Label information as confirmed, observed, reported, or unknown.",
-                        "Do not repost screenshots or secondhand warnings without source, date, and location.",
-                        "If instructions conflict, use the most local official source for your exact hazard and location."
+                        "Check the issuing agency, exact location, issue time, expiration and any newer instructions. An old warning may still circulate.",
+                        "Use current local authorities for evacuation routes, water safety, shelter locations and all-clear notices.",
+                        "Share verified updates with the time and source. Separate what you saw from what you heard. Avoid forwarding unverified screenshots."
                     ]
                 )
             ]
@@ -1231,47 +1016,46 @@ private enum ArkFileSurvivalGuideContent {
             id: "navigation",
             title: "Navigation and Signaling",
             shortTitle: "Nav",
-            lede: "GPS can fail. Practice paper maps, compass, sun, stars, terrain, route cards, and simple distress signals before you need them.",
+            lede: "Share your route before leaving. Plan how to get help without phone coverage.",
             systemImage: "location.north",
-            accent: Color.arkTeal,
+            accent: Color.arkInteractiveForeground,
             blocks: [
                 .steps(
                     "nav-stop",
-                    "If Lost: STOP",
+                    "Lost or separated",
                     lines: [
-                        "Stop moving as soon as you realize you are unsure.",
-                        "Think back to the last certain location and direction of travel.",
-                        "Observe terrain, sun, water flow, signs of habitation, and safe vantage points.",
-                        "Plan whether to stay put for rescue or move by a clear terrain rule."
+                        "Stop before you get farther off route. Move only as needed to get clear of immediate danger.",
+                        "Check your map and last known location. If lost, stay put where rescuers can find you. Avoid shortcuts, stream beds and steep slopes.",
+                        "Call emergency services if you need rescue. Give coordinates with their format, trail name, landmarks, number of people, injuries and clothing colors.",
+                        "Insulate yourself from the ground. Hang bright fabric nearby. Whistle three times, pause and listen. Conserve battery. Tell rescuers if danger forces you to move."
                     ]
                 ),
                 .checklist(
                     "nav-carry",
-                    "Carry and Prepare",
+                    "Before you head out",
                     lines: [
-                        "Paper map, compass, pencil, whistle, headlamp, spare batteries, bright cloth, signal mirror, and power bank.",
-                        "Offline maps downloaded before travel.",
-                        "Route, destination, vehicle location, and return time shared with someone reliable.",
-                        "Local magnetic declination known if precision matters."
+                        "Leave a route, vehicle location, return time and instructions for when to call for help with a trusted person.",
+                        "Pack a paper map, compass, pencil, whistle, headlamp, spare batteries, bright cloth and power bank. Carry water, layers and emergency shelter.",
+                        "Download the right map detail and try it offline. A map alone cannot tell you a route is passable or call for rescue."
                     ]
                 ),
                 .plain(
                     "nav-direction",
-                    "Finding Direction",
+                    "Check your position",
                     lines: [
-                        "Shadow stick: mark the first shadow tip, wait 15 to 30 minutes, mark the second; the line runs west to east.",
-                        "Northern hemisphere: use the Big Dipper pointer stars to find Polaris, the North Star.",
-                        "Map orientation: turn the map until terrain features match the ground."
+                        "Match several landmarks to the map. Confirm the scale and whether your coordinates use decimal degrees or another format.",
+                        "Use a compass you have practiced with. Account for local magnetic declination. Move away from large metal objects that may distort the reading.",
+                        "Sun, shadows and stars can mislead. If unsure, stay in a safe place and signal instead of guessing a direction."
                     ]
                 ),
-                .info(
+                .checklist(
                     "nav-signals",
-                    "Distress Signals",
+                    "Signal for help",
                     lines: [
-                        "Three of anything is a distress signal: three fires, three whistle blasts, three flashes, or three repeated sounds.",
-                        "SOS in Morse is three short, three long, three short.",
-                        "Ground-to-air markers should be large, high contrast, and visible from above.",
-                        "A whistle carries farther than shouting and uses less energy."
+                        "Spread a bright jacket against contrasting ground in a safe opening. Call or activate a rescue beacon if available. A phone map pin alone does not send your location.",
+                        "Use short groups of three whistle blasts or light flashes. Pause and listen for a reply. A distress signal may go unrecognized.",
+                        "To signal SOS, use three short, three long and three short flashes.",
+                        "Avoid lighting signal fires. Keep a signal visible by weighting the edges of the fabric with stones."
                     ]
                 )
             ]
@@ -1282,34 +1066,49 @@ private enum ArkFileSurvivalGuideContent {
             shortTitle: "Hazards",
             lede: "Know your local top hazards, alert systems, evacuation zones, and shelter locations. One generic kit is not enough.",
             systemImage: "exclamationmark.triangle",
-            accent: Color.arkAmber,
+            accent: Color.arkLockedForeground,
             blocks: [
-                .info(
+                .plain(
                     "hazards-watch-warning",
-                    "Watch vs Warning",
-                    body: "Watch means conditions are favorable: prepare and stay alert. Warning means the hazard is occurring or imminent: take protective action now."
+                    "U.S. weather alerts",
+                    lines: [
+                        "Watch — hazardous conditions are possible. Prepare to act and monitor official updates.",
+                        "Warning — a dangerous event is happening, imminent or expected. Follow the protective action for your location and the time given.",
+                        "Advisory — conditions could cause harm or serious inconvenience. Read the precautions and adjust plans.",
+                        "Check the area and effective times. A saved alert may have been changed or canceled. A missing alert is no assurance of safety."
+                    ]
                 ),
                 .checklist(
                     "hazards-actions",
-                    "Protective Actions",
+                    "Protective actions by hazard",
                     lines: [
-                        "Hurricane: know evacuation zone, leave if ordered, secure loose outdoor items, protect windows, and store water early.",
-                        "Tornado: lowest interior room, away from windows, head and neck protected.",
-                        "Earthquake: Drop, Cover, Hold On; secure furniture and water heaters before hazard season.",
-                        "Flood: move to higher ground and never walk or drive through floodwater.",
-                        "Wildfire: create defensible space and evacuate early.",
-                        "Winter storm: safe heat only, protect pipes, clear exhaust vents, and stay off roads if possible.",
-                        "Extreme heat: cooling centers, hydration, activity reduction, and check-ins for vulnerable people."
+                        "Flood or storm surge — move to high ground early. Never walk or drive through floodwater. Avoid basements.",
+                        "Tsunami — after strong or long coastal shaking, a sudden sea change or a loud ocean roar, head inland or uphill as soon as it is safe to move. Don’t wait for an alert or return after the first wave.",
+                        "Tornado — get into a storm shelter or sturdy building. Use a small interior room on the lowest safe floor, away from windows. Protect your head and neck.",
+                        "Hurricane — know your evacuation zone. Leave as directed before routes flood. Stay inside away from windows if told to shelter.",
+                        "Lightning — at thunder, enter a substantial building or enclosed hardtop vehicle. Wait at least 30 minutes after the last thunder before returning outside.",
+                        "Earthquake indoors — drop, cover and hold on. Expect aftershocks. Outside, stay clear of buildings and wires.",
+                        "Wildfire — leave before routes close. For smoke, seek clean indoor air with cooling. Never let preparations delay evacuation.",
+                        "Winter storm — avoid travel. Keep vents clear and use safe heat. Never run a generator indoors or in a garage.",
+                        "Extreme heat — move to air conditioning and check on vulnerable people. Confusion or collapse requires emergency help and rapid cooling."
                     ]
                 ),
-                .steps(
-                    "hazards-homework",
-                    "Local Hazard Homework",
+                .warning(
+                    "hazards-radiation",
+                    "Radiation emergency",
                     lines: [
-                        "Sign up for county and city emergency alerts.",
-                        "Know evacuation zones for hurricane, wildfire, flood, tsunami, or dam failure if applicable.",
-                        "Learn water, electricity, and gas shutoffs.",
-                        "Keep printed maps because apps may fail when power or data networks are overloaded."
+                        "Get inside the nearest safe building, preferably brick or concrete. Move to a basement or the center away from windows and exterior walls.",
+                        "If exposed outside, carefully remove outer clothing without shaking it. Seal it in a bag away from others. Wash gently with soap and water and put on clean clothes.",
+                        "Stay inside and monitor official updates. Be prepared to shelter for at least 24 hours unless directed otherwise or the building is unsafe. Take potassium iodide only on public health or medical advice."
+                    ]
+                ),
+                .checklist(
+                    "hazards-homework",
+                    "Plan for hazards at home and work",
+                    lines: [
+                        "Find local warning channels, evacuation zones and accessible shelters. Identify a safe place at work, school and home for each likely hazard.",
+                        "Walk through two safe exits. Keep printed routes and emergency numbers with your kit.",
+                        "Learn utility procedures from your providers. If you suspect a gas leak, leave without touching switches and call from safety. Have a professional restore service."
                     ]
                 )
             ]
@@ -1320,36 +1119,35 @@ private enum ArkFileSurvivalGuideContent {
             shortTitle: "Vehicle",
             lede: "A vehicle can be transport, shelter, charging source, and supply cache. It can also become a trap in flood, fire, tornado, or winter conditions.",
             systemImage: "car",
-            accent: Color.arkWood,
+            accent: Color.arkLockedForeground,
             blocks: [
                 .checklist(
                     "vehicle-kit",
-                    "Vehicle Kit",
+                    "Pack for a roadside delay",
                     lines: [
-                        "Jumper cables or jump starter, spare tire, jack, lug wrench, inflator, pressure gauge, reflective triangles, and basic tools.",
-                        "Water, shelf-stable snacks, blanket, first aid kit, flashlight, phone charger, power bank, paper maps, and cash.",
-                        "Rain poncho, warm layers, gloves, hat, ice scraper, small shovel, traction sand, and sun protection for hot climates."
+                        "Keep a light, reflective warning gear, first aid, charger, power bank, paper maps, drinking water, snacks and blankets.",
+                        "Carry a pressure gauge, spare tire or repair kit and the tools you know how to use. Call for help if traffic makes a repair unsafe.",
+                        "Add warm layers, gloves, an ice scraper, a shovel and traction material in winter. Check supplies after extremes of heat or cold."
                     ]
                 ),
-                .steps(
+                .checklist(
                     "vehicle-load",
-                    "Load Order When Minutes Matter",
+                    "If you must leave now",
                     lines: [
-                        "People, pets/service animals, mobility equipment, critical medical devices, oxygen, and medications.",
-                        "Go-bags, water, food, phone/radio chargers, cash, maps, and IDs.",
-                        "Insurance documents, pet records, comfort items, spare clothing, and sanitation supplies.",
-                        "Only then consider extra valuables; do not delay departure for replaceable property."
+                        "Leave promptly when ordered. Bring people, service animals and pets. Help anyone who needs accessible transport.",
+                        "Take critical medication, medical and mobility equipment, communication aids and backup power if within reach.",
+                        "Take go-bags, water, food, phone, chargers, cash, keys, maps and IDs if safe. Never delay departure for property."
                     ]
                 ),
                 .warning(
                     "vehicle-hazards",
-                    "Vehicle Hazard Rules",
+                    "Vehicle hazards",
                     lines: [
-                        "Flood: never drive through flooded roads.",
-                        "Tornado: vehicles and overpasses are unsafe; get to sturdy shelter if possible.",
-                        "Wildfire: leave before smoke and fire block routes.",
-                        "Winter: stay with the vehicle unless a safe building is close and visible; clear the exhaust before running the engine.",
-                        "Heat: never leave children, pets, or vulnerable adults in a parked vehicle."
+                        "Flood — turn around at water or barricades. If trapped in fast-moving water, stay in the vehicle. If water rises inside, get onto the roof and signal for help. Call emergency services.",
+                        "Tornado — seek a sturdy building before the storm arrives. Avoid overpasses. If caught in the car with no safer shelter, buckle in, get below window level and shield your head.",
+                        "Wildfire — leave early along open official routes. Don’t drive into smoke, fire or a closed road.",
+                        "Stranded in snow — stay with the vehicle unless unsafe. Signal for help. Before running the engine, clear snow from the exhaust and crack a window. Keep the exhaust clear, run briefly for heat and stay awake. Never run it in an enclosed space.",
+                        "Heat — never leave children, pets or anyone needing assistance in a parked car, even briefly."
                     ]
                 )
             ]
@@ -1358,51 +1156,64 @@ private enum ArkFileSurvivalGuideContent {
             id: "special-care",
             title: "Special Populations Care",
             shortTitle: "Care",
-            lede: "Preparedness is personal. Infants, older adults, disabled people, chronically ill people, and pets need plans generic kits miss.",
+            lede: "Plan with each person. Work out what they need to eat, communicate, move and continue care if services stop.",
             systemImage: "person.2",
-            accent: Color.arkReef,
+            accent: Color.arkInteractiveForeground,
             blocks: [
                 .checklist(
                     "care-sheet",
                     "Care Sheet for Each Person",
                     lines: [
-                        "Name, date of birth, emergency contacts, doctor, pharmacy, insurance, diagnoses, and allergies.",
-                        "Medication name, dose, schedule, refill information, and what happens if a dose is missed.",
-                        "Equipment needs: oxygen, CPAP, ventilator, dialysis, powered wheelchair, communication device, or refrigeration.",
-                        "Evacuation needs: transport type, mobility limits, service animal or pet plan, sensory and communication needs."
+                        "Keep a dated paper copy in a waterproof pouch. Share it with trusted helpers.",
+                        "List emergency contacts, care providers, pharmacy, insurance, health conditions and allergies.",
+                        "Record each medicine, dose and schedule, plus the prescriber's instructions for missed doses.",
+                        "Include equipment, power and refrigeration needs. Write down backup arrangements for dialysis, oxygen and other essential care.",
+                        "Agree on accessible transport, a meeting place, communication support and a plan for service animals and pets."
                     ]
                 ),
                 .checklist(
                     "care-module",
-                    "72-Hour Care Module",
+                    "Medical supplies for evacuation",
                     lines: [
-                        "Current medications, dosing list, copies of labels, and pharmacy contact.",
-                        "Mobility repair items, chargers, transfer aids, gloves, and equipment instructions.",
-                        "Written cards, picture boards, hearing-aid batteries, interpreter notes, comfort items, and routine cards.",
-                        "Allergy-safe, diabetic, renal, texture-safe, formula, feeding, and pet supplies."
+                        "Pack for a quick departure. Plan for at least a week of supplies where possible. Ask your pharmacist about refills.",
+                        "Include medicines, a printed care sheet, copies of labels and equipment instructions.",
+                        "Pack chargers, spare batteries, hearing aids, glasses, mobility supplies and communication cards as needed.",
+                        "Bring appropriate food, water, feeding supplies, infant formula if used, and supplies for service animals and pets.",
+                        "Practice the plan with your support network. Check batteries and replace expired supplies."
                     ]
                 ),
-                .steps(
+                .danger(
+                    "care-pregnancy",
+                    "Pregnancy, childbirth and the year after birth",
+                    lines: [
+                        "Call 911 in the U.S. or your local emergency number for heavy bleeding, fainting, seizure, chest pain, trouble breathing or if birth seems imminent with a strong urge to push. Use speakerphone and follow the dispatcher.",
+                        "If you can’t connect, send someone for emergency help. Check the newborn’s breathing immediately. If breathing is absent or abnormal, get emergency help for the baby at once. Tell the dispatcher or rescuer. Do not wait for a cry.",
+                        "For a newborn breathing normally, dry gently and keep warm with a clean, dry towel. Keep the face uncovered and watch breathing. Never shake or hold a baby upside down. Both parent and baby need urgent assessment after an unexpected delivery.",
+                        "During pregnancy, seek care immediately for bleeding, leaking fluid or a baby moving less than usual. Contact your maternity team now, even at night.",
+                        "During pregnancy and for a year afterward, get medical help immediately for a severe or persistent headache, vision changes, fever of 100.4°F (38°C) or more, severe belly pain, one-sided leg swelling or thoughts of harming yourself or the baby.",
+                        "Tell responders if you are pregnant or gave birth in the past year. If you cannot reach your care team, seek emergency care."
+                    ]
+                ),
+                .checklist(
                     "care-infant-feeding",
                     "Infant Feeding in Emergencies",
                     lines: [
-                        "Breastfeeding stays safe during most emergencies; give the nursing parent extra water and food.",
-                        "Ready-to-feed formula is the safest option when clean water is limited; store some even if you normally use powder.",
-                        "Mix powdered formula only with bottled water or water that was boiled and cooled; wash hands first.",
-                        "Use prepared formula within 2 hours at room temperature, and within 1 hour after a feeding starts; discard leftovers.",
-                        "Wash bottles and nipples with safe water and soap, and boil them when possible.",
-                        "Do not water down formula to stretch supply, and do not substitute other milks for infants under 1 year."
+                        "Continue breastfeeding if possible. For formula-fed babies, use ready-to-feed formula when possible. Never add water to ready-to-feed formula.",
+                        "Wash hands. Use clean, sanitized feeding items. Ask a health worker for help if safe water or clean feeding supplies are unavailable.",
+                        "Powdered formula is not sterile. Use safe water. If chemicals may be in tap water, boiling cannot fix it. Use safe bottled water or ready-to-feed formula.",
+                        "If using powder for a baby under 2 months, born prematurely or with weakened immunity, boil safe water, including bottled water, and wait about 5 minutes. Mix while the water is still very hot.",
+                        "For every powdered feed, measure water first and then add powder exactly as the label directs. Never dilute or make homemade formula. Cool hot formula before feeding. A few drops on your wrist should feel warm or cool, never hot.",
+                        "At room temperature, finish within 2 hours of mixing and within 1 hour of starting the feed, whichever comes first. Discard leftovers after feeding."
                     ]
                 ),
-                .steps(
+                .checklist(
                     "care-power",
                     "Powered Medical Equipment Plan",
                     lines: [
-                        "Write the device name, power draw, battery runtime, charger type, and inverter requirements.",
-                        "Ask the supplier or clinician what backup power and travel setup is approved.",
-                        "Set a relocation trigger before batteries run low.",
-                        "Register with utility and local emergency programs, but treat registration as backup, not a guarantee.",
-                        "Keep paper instructions so another caregiver can operate equipment under stress."
+                        "If a power loss threatens life-sustaining care, call 911 in the U.S. or your local emergency number immediately. Do not wait for batteries to run out.",
+                        "Ask the supplier which backups are safe. Record the device model, power needs, battery life, backup steps and supplier phone number.",
+                        "Keep batteries charged. Practice switching to backup power with caregivers. Store paper instructions with the device.",
+                        "Choose a powered destination and arrange accessible transport early. Tell your utility and fire department about your equipment. Plan for an extended outage."
                     ]
                 )
             ]
@@ -1411,48 +1222,44 @@ private enum ArkFileSurvivalGuideContent {
             id: "security",
             title: "Security and Situational Awareness",
             shortTitle: "Security",
-            lede: "Avoid trouble through awareness, preparation, neighbor cooperation, and a low profile. Confrontation is the last option.",
+            lede: "Keep exits clear, look out for neighbors and avoid confrontation.",
             systemImage: "shield",
-            accent: Color.arkTeal,
+            accent: Color.arkInteractiveForeground,
             blocks: [
-                .plain(
+                .checklist(
                     "security-awareness",
-                    "Awareness States",
+                    "Recognize immediate danger",
                     lines: [
-                        "White: oblivious. Avoid outside the home.",
-                        "Yellow: relaxed but aware. Sustainable default.",
-                        "Orange: a specific person, vehicle, or situation has attention.",
-                        "Red: active threat and action plan in motion."
+                        "Notice exits and safe places, especially in unfamiliar buildings or crowds. Stay with children and anyone who needs assistance.",
+                        "Respond to observable hazards or threats. Avoid approaching a confrontation to investigate.",
+                        "If threatened, create distance, find safety and contact emergency services when safe."
                     ]
                 ),
                 .checklist(
                     "security-home",
-                    "Home Hardening",
+                    "Keep exits usable",
                     lines: [
-                        "Solid-core or metal doors, reinforced strike plates with long screws, deadbolts, and peephole or camera.",
-                        "Secondary window locks, dowels in sliding tracks, and maintained sight lines near windows.",
-                        "Motion lights, dusk-to-dawn lighting, and charged headlamps.",
-                        "Generator or extension-cord routing that does not leave doors or windows open."
+                        "Check locks, outside lighting and the view from the door. Keep escape routes clear, including windows used as exits.",
+                        "Make sure everyone can unlock doors and exit without searching for a key. Practice in the dark with a flashlight.",
+                        "Keep electrical cords away from walkways and out of closing doors or windows. Never block an exit to secure supplies."
                     ]
                 ),
-                .info(
+                .plain(
                     "security-community",
-                    "Community Is the Multiplier",
+                    "Check on neighbors",
                     lines: [
-                        "Know neighbor names and phone numbers before the emergency.",
-                        "Identify useful skills, tools, and people who need checking.",
-                        "Set simple check-in protocols.",
-                        "Coordinate without advertising every supply publicly."
+                        "Ask who wants a check-in and what help they need. Agree on a time and a backup contact.",
+                        "Share verified local updates, transport options and useful skills. Protect private medical and location details.",
+                        "If a neighbor may be in immediate danger, call emergency services. Don’t enter an unsafe building."
                     ]
                 ),
-                .warning(
+                .plain(
                     "security-deescalate",
-                    "Conflict Reduction",
+                    "Reduce conflict",
                     lines: [
-                        "Keep tone calm and give clear choices.",
-                        "Avoid public arguments over scarce resources.",
-                        "Do not pursue people; document suspicious damage only if safe.",
-                        "Use distance, time, barriers, and a closed door whenever possible."
+                        "Keep your voice calm and leave room to move away. Avoid arguments about scarce supplies.",
+                        "Use distance and barriers. Leave if threatened. Do not confront or pursue anyone.",
+                        "Call for help from safety. Describe what happened and where. Record damage only when safe."
                     ]
                 )
             ]
@@ -1461,50 +1268,44 @@ private enum ArkFileSurvivalGuideContent {
             id: "psychology",
             title: "Mindset and Survival Psychology",
             shortTitle: "Mindset",
-            lede: "Mental state shapes outcomes. Calm people make better choices, conserve energy, and keep groups functional.",
+            lede: "Stress can make it hard to focus. Get safe first, then work through one task at a time.",
             systemImage: "brain.head.profile",
-            accent: Color.arkReef,
+            accent: Color.arkInteractiveForeground,
             blocks: [
                 .steps(
                     "mindset-stop",
-                    "Control Panic with STOP",
+                    "Choose the next safe action",
                     lines: [
-                        "Stop moving.",
-                        "Think: what is the actual threat?",
-                        "Observe: what do I have, where am I, what is the weather?",
-                        "Plan: choose the next single action."
+                        "Get out of immediate danger and call for help first. Do not pause in a hazardous place.",
+                        "Once safe, identify the most urgent need. Check who is with you and what resources are available.",
+                        "Pick one manageable action and agree on when to reassess."
                     ]
                 ),
-                .steps(
+                .plain(
                     "mindset-box",
-                    "Box Breathing",
+                    "Settle after a scare",
                     lines: [
-                        "Inhale through the nose for 4 seconds.",
-                        "Hold for 4 seconds.",
-                        "Exhale through the mouth for 4 seconds.",
-                        "Hold empty for 4 seconds.",
-                        "Repeat 4 to 8 cycles."
+                        "Sit somewhere safe. Feel your feet on the ground and name a few things you can see and hear.",
+                        "Breathe gently at a comfortable pace. Avoid forced deep breaths or breath-holding. Stop if dizzy.",
+                        "Don’t assume shortness of breath, chest pressure, confusion or fainting is anxiety. Seek emergency help."
                     ]
                 ),
-                .warning(
+                .plain(
                     "mindset-traps",
-                    "Common Traps",
+                    "When plans change",
                     lines: [
-                        "Normalcy bias: refusing to accept that an emergency is happening.",
-                        "Sunk-cost thinking: refusing to abandon a path, vehicle, or shelter that is no longer working.",
-                        "Get-there-itis: pushing through worsening conditions to reach a goal that can wait.",
-                        "Hero fatigue: trying to handle everything alone and burning out."
+                        "If conditions worsen, reassess the route and destination. Don’t push past a closure or warning because you are close.",
+                        "Ask for help before exhaustion affects decisions. Take turns resting and caring for others.",
+                        "Stay connected with someone you trust. Seek professional support if distress persists or disrupts daily life. For immediate danger call emergency services."
                     ]
                 ),
                 .checklist(
                     "mindset-team",
-                    "Run the Group Like a Team",
+                    "Keep the group together",
                     lines: [
-                        "Name the leader for the next hour.",
-                        "Assign one short task at a time.",
-                        "Keep a status board: people, pets, water, food, power, sanitation, medical, security, next update.",
-                        "Schedule information checks instead of constant news.",
-                        "Pair people for risky tasks."
+                        "Choose a coordinator and a backup. Give each person one clear task and check that they understood it.",
+                        "Write down who is present, urgent needs, remaining supplies and the next update time. Include pets and medical equipment.",
+                        "Schedule breaks and check-ins. Avoid sending anyone into dangerous conditions."
                     ]
                 )
             ]
@@ -1515,49 +1316,46 @@ private enum ArkFileSurvivalGuideContent {
             shortTitle: "Plan",
             lede: "Supplies only help when people know where they are, how to use them, and when to leave.",
             systemImage: "square.and.pencil",
-            accent: Color.arkAmber,
+            accent: Color.arkLockedForeground,
             blocks: [
-                .steps(
+                .checklist(
                     "planning-household",
-                    "Household Emergency Plan",
+                    "Family emergency plan",
                     lines: [
-                        "Choose an out-of-area contact and write phone numbers on paper.",
-                        "Pick meeting places near home, outside the neighborhood, and outside town.",
-                        "Assign roles for go-bags, medications, pets, documents, water shutoff, and chargers.",
-                        "Map at least two evacuation routes and one backup destination in each direction.",
-                        "Plan for mobility, medical equipment, refrigerated meds, infants, pets, and communication needs."
+                        "Choose an out-of-area contact. Write down family, school, caregiver, pharmacy, utility and vet numbers. Give everyone a paper copy.",
+                        "Pick a meeting spot just outside the home and another outside the neighborhood. Practice reaching them.",
+                        "Assign roles for children, pets, medication, mobility equipment, chargers and go-bags. Arrange backup transport.",
+                        "Identify two ways out and an accessible destination. Confirm where pets are accepted. Keep maps offline and on paper."
                     ]
                 ),
                 .checklist(
                     "planning-kits",
-                    "Kit Types",
+                    "Build a kit you can use",
                     lines: [
-                        "Go-bag: leave quickly for 72 hours.",
-                        "Home shelter kit: 2 weeks of water, food, sanitation, heat/cooling, tools, and backup power.",
-                        "Vehicle kit: breakdown, winter stranding, evacuation traffic, and roadside safety.",
-                        "Bedside kit: shoes, light, whistle, glasses, gloves, and local hazard items."
+                        "Go-bag — pack essentials you can carry. Start with water, ready-to-eat food, medication, ID, radio, light, chargers and first aid.",
+                        "Home — start with at least three days of supplies and build toward two weeks. Plan for food, water, sanitation, safe temperatures and backup power.",
+                        "Vehicle — pack for breakdowns, weather and delays. Secure loose items.",
+                        "Bedside — keep shoes, glasses, a light, whistle and needed mobility aids within reach."
                     ]
                 ),
                 .warning(
                     "planning-triggers",
-                    "Evacuation Triggers",
+                    "When to leave",
                     lines: [
-                        "Official evacuation order.",
-                        "Water over the road or rising floodwater.",
-                        "Smoke or fire moving toward route.",
-                        "Unsafe indoor heat or cold.",
-                        "Medical power or medication limit reached.",
-                        "Gas smell, structural damage, or fire."
+                        "Follow evacuation orders promptly. If fire, smoke or a gas leak threatens the building, leave immediately and call from safety.",
+                        "Act before routes flood or close. Never cross a flooded road or enter smoke to reach your planned destination.",
+                        "Arrange a move before indoor temperatures are dangerous or medical power or medication runs out.",
+                        "Some hazards require sheltering in place. Follow the instruction for your specific location. If trapped or unable to evacuate, call for help and give your exact location."
                     ]
                 ),
                 .checklist(
                     "planning-maintenance",
-                    "Maintenance Schedule",
+                    "Keep the plan current",
                     lines: [
-                        "Monthly: charge power banks and check radios, lights, pet, and infant supplies.",
-                        "Every 6 months: rotate home-filled water, update contacts and medical sheets, change seasonal clothing.",
-                        "Yearly: review insurance, documents, food, extinguishers, smoke alarms, carbon monoxide alarms, and generator service.",
-                        "Before hazard season: fuel, vehicle maintenance, route review, and hazard-specific supplies."
+                        "Monthly — test smoke and carbon monoxide alarms and check lights, radio, chargers and supplies. Follow device replacement instructions.",
+                        "Every 6 months — replace home-filled water, update contacts and medicine lists, practice exits and swap seasonal clothing.",
+                        "Before hazard season — check insurance, vehicle, extinguishers, backup power and evacuation routes. Service equipment as directed.",
+                        "After each use or change in household needs — restock, update the plan and tell everyone."
                     ]
                 )
             ]
@@ -1568,49 +1366,44 @@ private enum ArkFileSurvivalGuideContent {
             shortTitle: "Recovery",
             lede: "After immediate danger, hazards change: unstable structures, gas leaks, floodwater, mold, paperwork, scams, and exhaustion.",
             systemImage: "arrow.triangle.2.circlepath",
-            accent: Color.arkWood,
+            accent: Color.arkLockedForeground,
             blocks: [
-                .checklist(
+                .danger(
                     "recovery-return",
-                    "Return Home Safely",
+                    "Before returning home",
                     lines: [
-                        "Wait for official clearance if evacuated.",
-                        "Stay away from downed lines, damaged gas lines, floodwater, unstable structures, and damaged trees.",
-                        "If you smell gas, hear hissing, or suspect a leak, leave immediately and call from a safe distance.",
-                        "Use flashlights, not candles, when inspecting.",
-                        "Wear boots, gloves, eye protection, and respiratory protection for debris, mold, ash, or flood cleanup."
+                        "Wait for official clearance. Avoid downed lines, floodwater, unstable buildings, damaged trees and gas leaks.",
+                        "If you smell gas or hear hissing, leave immediately without using switches, phones or flames inside. Call emergency services and the utility from safety.",
+                        "Never step into standing water near electrical equipment. Leave damaged utilities to qualified professionals."
                     ]
                 ),
                 .steps(
                     "recovery-first-hour",
-                    "First Hour Back",
+                    "First inspection",
                     lines: [
-                        "Walk the outside first if safe, checking walls, foundation, roof, utilities, downed lines, gas smell, and floodwater.",
-                        "Do not enter if the structure looks unsafe, smells like gas, has standing water near electricity, or has not been cleared.",
-                        "Turn around if you feel dizziness, headache, nausea, burning eyes or throat, or trouble breathing.",
-                        "Photograph damage before moving items, then protect openings only if safe.",
-                        "Keep children, pets, and unnecessary helpers away until hazards are controlled."
+                        "Check the exterior from a safe distance. Stay out if the structure may be unstable or there is standing water near electricity. Get a professional assessment.",
+                        "If safe to enter, use a flashlight. If anyone develops a headache, dizziness, nausea or breathing trouble, get outside and call emergency services.",
+                        "Keep children and pets away from cleanup. Wear sturdy boots, gloves and eye protection. For mold, use a well-fitting N95 or better. It won’t protect against gas or carbon monoxide.",
+                        "People with asthma, lung disease or weakened immunity should avoid mold cleanup. Get expert help for hazardous debris."
                     ]
                 ),
                 .steps(
                     "recovery-document",
-                    "Document Before Cleanup",
+                    "Document damage safely",
                     lines: [
-                        "Photograph or video all damage before moving items if safe.",
-                        "Make an inventory of damaged or lost items.",
-                        "Save receipts for lodging, food, repairs, fuel, supplies, and cleanup.",
-                        "Keep damaged items until insurer or local officials give instructions unless unsafe.",
-                        "Track calls, claim numbers, names, dates, and promises in one notebook."
+                        "Photograph damage from a safe place before cleanup. Never enter an unsafe area for a picture.",
+                        "List losses and save receipts for temporary housing, food, repairs, supplies and cleanup.",
+                        "Notify your insurer. Ask what evidence to keep before discarding damaged property. Follow public health instructions for unsafe food and waste.",
+                        "Record claim numbers, dates, names and commitments together."
                     ]
                 ),
                 .warning(
                     "recovery-scams",
-                    "Scam Resistance",
+                    "Avoid recovery scams",
                     lines: [
-                        "Be cautious with door-to-door repair offers, pressure tactics, blank contracts, and large upfront payments.",
-                        "Verify licenses, insurance, references, and written estimates.",
-                        "Do not share personal or financial information with unexpected callers claiming to be aid staff.",
-                        "Government disaster assistance workers should not charge a fee to apply."
+                        "Verify unexpected callers through an independently obtained agency number. Don’t give them financial details or verification codes.",
+                        "FEMA does not charge you to apply for assistance. Be wary of offers to speed up a claim for a fee.",
+                        "Check licenses, insurance and references. Get written estimates. Avoid blank contracts, pressure and demands for full payment up front."
                     ]
                 )
             ]
@@ -1619,44 +1412,38 @@ private enum ArkFileSurvivalGuideContent {
             id: "sources",
             title: "Sources and Further Reading",
             shortTitle: "Sources",
-            lede: "Source names are useful offline for auditability. Links from the desktop guide require internet access.",
+            lede: "This offline summary cannot cover every situation. Local responders and current official instructions take priority.",
             systemImage: "books.vertical",
-            accent: Color.arkTeal,
+            accent: Color.arkInteractiveForeground,
             blocks: [
                 .plain(
                     "sources-agencies",
-                    "Primary Agency References",
+                    "Sources by topic",
                     lines: [
-                        "CDC emergency water, disaster health, heat, cold, sanitation, cleanup, and carbon monoxide guidance.",
-                        "EPA emergency drinking-water disinfection guidance.",
-                        "Ready.gov and FEMA Build a Kit, Make a Plan, alerts, hazard pages, and CERT materials.",
-                        "NOAA and National Weather Service flood, tornado, hurricane, heat, winter, and weather-radio guidance.",
-                        "American Red Cross first aid, CPR, AED, heart attack care, and disaster recovery resources.",
-                        "USDA FSIS power-outage food safety guidance.",
-                        "National Center for Home Food Preservation tested preservation guidance."
+                        "First aid — 2025 American Heart Association CPR guidance, American Red Cross first aid and U.S. Poison Control.",
+                        "Water — CDC emergency water storage, treatment and advisories. The bleach calculator uses the U.S. EPA emergency drinking water table for the specified products.",
+                        "Food — CDC and FoodSafety.gov power outage guidance. Check individual foods if time or temperature is uncertain.",
+                        "Weather — National Weather Service hazard guidance and NOAA Weather Radio. Use current local alerts for live decisions.",
+                        "Home and outdoors — CDC disaster safety, U.S. Fire Administration, Consumer Product Safety Commission and National Park Service.",
+                        "Planning — American Red Cross household emergency plans and local emergency management."
+                    ]
+                ),
+                .plain(
+                    "sources-printed",
+                    "Keep current information on paper",
+                    lines: [
+                        "Print your household plan, local evacuation and shelter instructions, medication list, medical device instructions and local emergency numbers.",
+                        "Use current first aid and CPR references that match your training. Older manuals may contain outdated techniques or advice intended for specialists.",
+                        "Write the update date on each copy. Replace it when instructions change."
                     ]
                 ),
                 .checklist(
-                    "sources-printed",
-                    "Printed References Worth Keeping",
-                    lines: [
-                        "US Army Survival Manual.",
-                        "NOLS Wilderness Medicine.",
-                        "Where There Is No Doctor and Where There Is No Dentist.",
-                        "Regional edible plant field guides taught alongside in-person foraging instruction.",
-                        "Deep Survival for psychology and decision-making."
-                    ]
-                ),
-                .info(
                     "sources-training",
-                    "Skills to Take in Person",
+                    "Practice before an emergency",
                     lines: [
-                        "Red Cross First Aid plus CPR/AED.",
-                        "Stop the Bleed.",
-                        "CERT through local emergency management.",
-                        "Wilderness First Aid or Wilderness First Responder.",
-                        "Amateur radio Technician class.",
-                        "Local hazard, foraging, navigation, and equipment practice."
+                        "Take hands-on first aid, CPR and AED training for adults, children and infants. Practice choking response and bleeding control with an instructor.",
+                        "Ask local emergency management about Community Emergency Response Team (CERT) training.",
+                        "Practice with your own radio, maps, backup power and evacuation kit under safe conditions."
                     ]
                 )
             ]

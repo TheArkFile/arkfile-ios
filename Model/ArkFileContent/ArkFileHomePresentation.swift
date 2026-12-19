@@ -74,17 +74,24 @@ struct ArkFileHomePresentation: Equatable, Sendable {
         return ArkFileHomePresentation(mode: .prospective, hasLocalPaidContent: hasLocalPaidContent)
     }
 
+    static func ownerDownloadSummary(_ items: [ArkFileLibraryContentItem]) -> String {
+        let ready = items.filter { $0.type != .map && ($0.isInstalled || $0.isSampleContent) }
+        // The bundled samples are usable offline even before the first download.
+        guard ready.contains(where: { !$0.isSampleContent && !$0.isBundledSampleAsset }) else {
+            return "Start with Emergency basics or pick individual titles."
+        }
+        let count = ArkFileLibraryDiscovery.titleCount(ready)
+        return count == 1 ? "1 title ready offline" : "\(count) titles ready offline"
+    }
+
     var showsAcquisitionIntroduction: Bool {
         mode == .prospective && !hasLocalPaidContent
     }
 
-    static let essentialsDescription = "Essentials Library includes first aid, food preservation, travel guides and Simple Wikipedia."
-    static let fullDescription = "Full Library includes everything in Essentials Library, plus \(ArkFileLibraryBenefits.fullLibraryAdditions)."
-
     var heroTitle: String {
         switch mode {
         case .prospective:
-            "Free with ArkFile"
+            "Your offline library"
         case .essentialsOwner:
             "You own Essentials Library"
         case .completeOwner:
@@ -95,7 +102,7 @@ struct ArkFileHomePresentation: Equatable, Sendable {
     var heroCopy: String {
         switch mode {
         case .prospective:
-            Self.essentialsDescription + "\n\n" + Self.fullDescription
+            "Essentials or Full Library. Pay once. Choose what to download."
         case .essentialsOwner:
             "Full Library adds \(ArkFileLibraryBenefits.fullLibraryAdditions)."
         case .completeOwner:
@@ -140,6 +147,20 @@ struct ArkFileHomePresentation: Equatable, Sendable {
 struct ArkFileHomeReadingPresentation: Equatable {
     let title: String
     let subtitle: String?
+
+    /// Keep technical file names out of the reading experience. Preserve the
+    /// user's own bookmark title and show its page or chapter exactly once.
+    static func saved(_ entry: ArkFileContentBookmark) -> Self {
+        let reading = make(articleTitle: entry.articleTitle, fileName: entry.fileName,
+            relativePath: entry.relativePath, contentType: entry.contentType, pageNumber: entry.pageNumber)
+        var detail = [reading.subtitle].compactMap { $0 }
+        if entry.contentType == .pdf, let number = entry.pageNumber, !reading.title.contains("(Page \(number))") {
+            detail.append("Page \(number)")
+        } else if entry.contentType == .htmlBook, let chapter = entry.chapterIndex {
+            detail.append("Chapter \(chapter + 1)")
+        }
+        return Self(title: reading.title, subtitle: detail.isEmpty ? nil : detail.joined(separator: " · "))
+    }
 
     static func make(
         articleTitle: String,

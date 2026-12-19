@@ -403,6 +403,7 @@ enum ArkFileContentDisplayName {
     private static let sampleWikipediaDisplayName = "Wikipedia Top 100 Articles (No Images), April 2026"
 
     private static let displayNameOverridesByRelativePath: [String: String] = [
+        "food-preparation/water/epa - emergency disinfection of drinking water (2017).pdf": "EPA Emergency Drinking Water Disinfection (2017)",
         "general/practical-skills/electonics and electrical engineering - stack exchange.zim": "Electronics and Electrical Engineering - Stack Exchange",
         "general/encyclopedias/wikipedia_en_100_nopic_2026-04.zim": sampleWikipediaDisplayName
     ]
@@ -656,7 +657,8 @@ final class ArkFileLocalContentLibrary: ObservableObject {
         let sampleRoot = Self.baseSampleContentRoot()
         let installerSaysInstalled = ArkFileContentPackInstaller.shared.state.phase == .installed
         let scannedInstalledCategories = await Task.detached(priority: .utility) {
-            Self.scan(rootURL: installedRoot)
+            ArkFileContentReleaseProvider.shared.refreshLocalInstallations()
+            return Self.scan(rootURL: installedRoot)
         }.value
         let installedItemAvailabilities = (previousInstalledItems + scannedInstalledCategories.flatMap(\.items))
             .map { item in

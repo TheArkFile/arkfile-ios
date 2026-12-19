@@ -32,45 +32,324 @@ enum ArkFileContentBrowserDownloadAction: Equatable {
     case unavailable
 }
 
+/// A bundled sample can appear in its original category after purchase.
+/// Keep it separate from files the user chose to put on this device.
+struct ArkFileBrowserDeviceContents {
+    let downloads: [ArkFileLibraryContentItem]
+    let samples: [ArkFileLibraryContentItem]
+
+    var downloadBytes: Int64 {
+        downloads.reduce(0) { $0 + $1.sizeBytes }
+    }
+
+    var homeSummary: String {
+        if !downloads.isEmpty { return installedSummary }
+        if samples.isEmpty { return "Open saved titles" }
+        return samples.count == 1 ? "1 sample works offline" : "\(samples.count) samples work offline"
+    }
+
+    var installedSummary: String {
+        let items = samples + downloads
+        let titles = ArkFileLibraryDiscovery.titleCount(items.filter { $0.type != .map })
+        let maps = items.filter { $0.type == .map }.count
+        let titleText = titles == 1 ? "1 title" : "\(titles) titles"
+        let mapText = maps == 1 ? "1 map" : "\(maps) maps"
+        return (maps == 0 ? titleText : "\(titleText) and \(mapText)") + " on this device"
+    }
+
+    /// Count each included title once, even when two editions can be chosen.
+    /// Keep installed copies in the calculation so they take precedence.
+    static func includedToDownload(
+        items: [ArkFileLibraryContentItem],
+        unavailablePaths: Set<String>,
+        input: ArkFileLockedContentResolutionInput
+    ) -> Int {
+        let titles = items.filter { $0.type != .map && ($0.isInstalled || !unavailablePaths.contains($0.id)) }
+        return ArkFileTitleAvailability.counts(for: titles, input: input)
+            .first { $0.availability == .includedDownload }?.count ?? 0
+    }
+
+    func favoriteTitles(savedPaths: Set<String>) -> [ArkFileLibraryContentItem] {
+        guard !savedPaths.isEmpty else { return [] }
+        let items = downloads + samples
+        // Prefer the exact installed copy, matching how reading history resolves a saved path.
+        let oldPaths = savedPaths.subtracting(items.map(\.relativePath))
+        let paths = savedPaths.union(oldPaths.map { ArkFileSavedContentIdentity.currentPath(for: $0) })
+        return items
+            .filter { $0.type != .map && paths.contains($0.relativePath) }
+            .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
+    }
+
+    init(items: [ArkFileLibraryContentItem]) {
+        var seen = Set<String>()
+        let installed = items.filter { $0.isInstalled && seen.insert($0.id).inserted }
+        samples = installed.filter { $0.isSampleContent || $0.isBundledSampleAsset }
+        downloads = installed.filter { !$0.isSampleContent && !$0.isBundledSampleAsset }
+            .sorted { $0.sizeBytes > $1.sizeBytes }
+    }
+}
+
+/// The Library and Content Updates use the same live prices, upgrade proof
+/// and restoration rules. The caller retains the selected title while Apple
+/// confirms ownership. No download operation is exposed by this sheet.
+struct ArkFileTitleComparisonSheet: View {
+    @ObservedObject private var installer = ArkFileContentPackInstaller.shared
+    @ObservedObject private var updates = ArkFileContentUpdateCoordinator.shared
+    @Environment(\.dismiss) private var dismiss
+    let catalog: ArkFileContentCatalog?
+    let items: [ArkFileLibraryContentItem]
+    let focus: ArkFilePackComparisonFocus
+    let targetTitle: String?
+    let onChoose: (ArkFilePackComparisonAction, ArkFileContentTier?) -> Void
+
+    var body: some View {
+        let metrics = ArkFileHomePackCardMetrics.make(items: items)
+        let ownership = ArkFileCompleteOwnershipMetrics.make(catalog: catalog, libraryItems: items)
+        NavigationStack {
+            ArkFilePackComparisonView(
+                catalog: catalog,
+                hasEssentialsAccess: installer.hasSavedLiteAccess,
+                hasCompleteAccess: installer.hasSavedCompleteAccess,
+                hasLocalPaidContent: installer.hasInstalledOrPartialContent || items.contains {
+                    $0.isInstalled && !$0.isBundledSampleAsset && $0.requiredTier.isIOSInstallable
+                },
+                hasCurrentEssentialsStoreKitProof: installer.hasCurrentStoreKitProof(for: .lite),
+                hasCurrentCompleteStoreKitProof: installer.hasCurrentStoreKitProof(for: .complete),
+                hasResolvedCurrentStoreKitProof: installer.hasResolvedCurrentStoreKitProof,
+                essentialsInstalledCount: metrics.installedEssentialsTitleCount,
+                completeInstalledCount: ownership.installedTitleSlots,
+                completeInstalledMapCount: ownership.installedMapCount,
+                isBusy: installer.isBusy || updates.canResume,
+                isCheckingApplePurchases: installer.isCheckingApplePurchases,
+                chooseEssentials: { choose(.lite) },
+                chooseComplete: { choose(.complete, currentEssentialsProof: $0) },
+                manageDownloads: { onChoose(.manageDownloads, nil) },
+                restorePurchases: { onChoose(.restorePurchases, nil) },
+                focus: focus,
+                targetTitle: targetTitle,
+                isPurchasePending: installer.hasPendingStoreKitPurchase || installer.entitlementFailureAction == .pendingApproval
+            )
+            .safeAreaInset(edge: .bottom) {
+                // Another window may have paused an update while this sheet was open.
+                if let message = updates.pausedOperationMessage {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(message).font(.subheadline)
+                        Button("Manage Current Download") { onChoose(.manageDownloads, nil) }
+                            .frame(minHeight: 44)
+                    }
+                    .padding()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.arkAppSurface)
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+        .tint(Color.arkInteractiveForeground)
+    }
+
+    private func choose(_ tier: ArkFileContentTier, currentEssentialsProof: Bool? = nil) {
+        let action = ArkFilePackComparisonActionResolver.resolve(
+            tier: tier,
+            hasEssentialsAccess: installer.hasSavedLiteAccess,
+            hasCompleteAccess: installer.hasSavedCompleteAccess,
+            hasResolvedCurrentStoreKitProof: installer.hasResolvedCurrentStoreKitProof,
+            hasCurrentEssentialsStoreKitProof: currentEssentialsProof ?? installer.hasCurrentStoreKitProof(for: .lite),
+            hasCurrentCompleteStoreKitProof: installer.hasCurrentStoreKitProof(for: .complete)
+        )
+        onChoose(action, tier)
+    }
+}
+
+enum ArkFileLibraryPage: Hashable {
+    case saved, downloads, storage, situation(ArkFileStarterPack), newTitles
+
+    var title: String {
+        switch self {
+        case .saved: "Saved"
+        case .downloads: "Downloads"
+        case .storage: "Manage storage"
+        case .situation(let pack): pack.title
+        case .newTitles: "New titles"
+        }
+    }
+}
+
+/// The active column owns one path, including every title opened from a
+/// situation or Saved. A sidebar selection can clear the whole path at once.
+enum ArkFileLibraryRoute: Hashable {
+    case page(ArkFileLibraryPage)
+    case detail(ArkFileLibraryContentItem)
+    case reader(ArkFileContentReaderDestination)
+    case updates
+    case guide(String, String?)
+    case tool(String)
+    case field(ArkFieldPage)
+}
+
+/// A sheet owns its path only for the lifetime of that presentation.
+struct ArkFileLibraryStack<Content: View>: View {
+    @State private var path: [ArkFileLibraryRoute] = []
+    @ViewBuilder let content: (Binding<[ArkFileLibraryRoute]>) -> Content
+
+    var body: some View {
+        NavigationStack(path: $path) { content($path) }
+    }
+}
+
+/// An encyclopedia uses the scene's existing article reader. Preserve only UI
+/// state here. A return must re-resolve files, prices and access from live data.
+struct ArkFileLibraryPosition: Equatable {
+    var filter: ArkFileLibraryFilter = .allContent
+    var group: ArkFileContentDisplayGroup?
+    var search = ""
+    var focusSearch = false
+    var expanded = Set<String>()
+    var allSituations = false
+    var page: ArkFileLibraryPage?
+    var showUpdates = false
+    var detailID: String?
+    var anchor: String?
+}
+
+@MainActor
+@Observable
+final class ArkFileLibraryScene {
+    struct Checkout {
+        let titleID: String
+        let afterRestore: ArkFileContentTier?
+        let origin: ArkFileLibraryPosition
+    }
+
+    var articleOrigin: ArkFileLibraryPosition?
+    var checkout: Checkout?
+    private var pendingReturn: ArkFileLibraryPosition?
+
+    func begin(filter: ArkFileLibraryFilter, focusSearch: Bool) {
+        reset()
+        pendingReturn = ArkFileLibraryPosition(filter: filter, focusSearch: focusSearch)
+    }
+
+    func requestReturn() {
+        pendingReturn = articleOrigin
+        articleOrigin = nil
+    }
+
+    func takeReturn() -> ArkFileLibraryPosition? {
+        defer { pendingReturn = nil }
+        return pendingReturn
+    }
+
+    func reset() {
+        checkout = nil
+        articleOrigin = nil
+        pendingReturn = nil
+    }
+}
+
+private enum ArkFileLibrarySceneKey: EnvironmentKey {
+    static let defaultValue: ArkFileLibraryScene? = nil
+}
+
+extension EnvironmentValues {
+    var arkFileLibraryScene: ArkFileLibraryScene? {
+        get { self[ArkFileLibrarySceneKey.self] }
+        set { self[ArkFileLibrarySceneKey.self] = newValue }
+    }
+}
+
 struct ArkFileContentBrowserView: View {
     let openItem: (ArkFileLocalContentItem) -> Void
+    let openRecent: (ArkFileLocalContentItem, ArkFileContentBookmark) -> Void
     var initialTargetRelativePath: String?
     private let dismissOnOpen: Bool
+    private let initialPage: ArkFileLibraryPage?
+    @Environment(\.arkFileLibraryScene) private var libraryScene
+    @Binding private var path: [ArkFileLibraryRoute]
+    private var page: ArkFileLibraryPage? {
+        guard case .page(let page) = path.first else { return nil }
+        return page
+    }
+    private var detailItem: ArkFileLibraryContentItem? {
+        for route in path {
+            if case .detail(let item) = route { return item }
+        }
+        return nil
+    }
+    @State private var showReadiness = false
+    @State private var selectedPlan: ArkFileStarterPackPlan?
+    @State private var situations = ArkFileSituationIndex(release: nil)
+    @State private var allSituations = false
+    @State private var newTitleIDs = Set<String>()
+    @State private var updateSizes: [String: Int64] = [:]
+    @State private var legacyConfirmation: ArkFileLibraryContentItem?
+    @StateObject private var network = NetworkState()
+    @ObservedObject private var bookmarks = ArkFileContentBookmarks.shared
     @State private var libraryFilter: ArkFileLibraryFilter
     @State private var selectedGroup: ArkFileContentDisplayGroup?
-    @State private var detailItem: ArkFileLibraryContentItem?
     @State private var showPackComparison = false
+    @State private var pendingComparisonAction: (ArkFilePackComparisonAction, ArkFileContentTier?)?
+    @State private var purchaseTitleID: String?
     @State private var comparisonFocus: ArkFilePackComparisonFocus = .general
     @State private var releaseDownloadTarget: ReleaseDownloadTarget?
     private struct ReleaseDownloadTarget: Identifiable {
-        let path: String
-        var id: String { path }
+        // No path means manage an existing operation, without opening a new review.
+        let path: String?
+        var repair = false
+        var id: String { path ?? "current-operation" }
     }
 
     init(
+        path: Binding<[ArkFileLibraryRoute]>,
         openItem: @escaping (ArkFileLocalContentItem) -> Void,
+        openRecent: @escaping (ArkFileLocalContentItem, ArkFileContentBookmark) -> Void,
         initialTargetRelativePath: String? = nil,
-        initialFilter: ArkFileLibraryFilter = .allContent,
+        initialFilter: ArkFileLibraryFilter? = nil,
         initialGroup: ArkFileContentDisplayGroup? = nil,
+        initialPage: ArkFileLibraryPage? = nil,
+        focusSearch: Bool = false,
         dismissOnOpen: Bool = true
     ) {
+        _path = path
         self.openItem = openItem
+        self.openRecent = openRecent
         self.initialTargetRelativePath = initialTargetRelativePath
         self.dismissOnOpen = dismissOnOpen
-        _libraryFilter = State(initialValue: initialFilter)
+        self.initialPage = initialPage
+        _focusSearch = State(initialValue: focusSearch)
+        _libraryFilter = State(initialValue: initialFilter ?? .allContent)
         _selectedGroup = State(initialValue: initialGroup)
     }
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @StateObject private var contentLibrary = ArkFileLocalContentLibrary.shared
+    @ObservedObject private var favorites = ArkFileContentFavorites.shared
+    @ObservedObject private var readingHistory = ArkFileReadingHistory.shared
     @StateObject private var liteInstaller = ArkFileContentPackInstaller.shared
+    @ObservedObject private var updates = ArkFileContentUpdateCoordinator.shared
     @State private var catalog: ArkFileContentCatalog?
+    @State private var unavailablePaths: Set<String> = []
     @State private var contentLicenseIndex: ArkFileContentLicenseIndex?
+    @State private var isLoadingLibrary = true
     @State private var sections: [ArkFileContentDisplayLibrarySection] = []
     @State private var expandedSectionIDs: Set<String> = []
     @State private var availableBytes: Int64?
-    @State private var itemPendingRemoval: ArkFileLibraryContentItem?
+    private typealias Receipt = ArkFileContentReleaseProvider.InstalledRevision
+    private struct RemovalSelection {
+        let displayName: String
+        let warning: String
+        let permanent: Bool
+        let receipt: Receipt?
+        let item: ArkFileLibraryContentItem?
+    }
+    @State private var storageReceipts: [String: Receipt] = [:]
+    @State private var incompleteMapDownloads: [Receipt] = []
+    @State private var itemPendingRemoval: RemovalSelection?
+    @State private var removingReceiptID: String?
     @State private var showCancelCurrentDownloadConfirmation = false
     @State private var showRemoveStoppedDownloadConfirmation = false
     @State private var removalError: String?
@@ -81,7 +360,7 @@ struct ArkFileContentBrowserView: View {
     @State private var pendingScrollTargetItemID: String?
     @State private var hasResolvedInitialTarget = false
     @State private var searchText = ""
-    @State private var didExpandIncludedSamples = false
+    @State private var focusSearch = false
     @State private var isAwaitingRestoreOutcome = false
     @State private var pendingPurchaseTierAfterRestore: ArkFileContentTier?
     @State private var pendingCellularRequest: ArkFilePendingContentDownload?
@@ -92,129 +371,53 @@ struct ArkFileContentBrowserView: View {
         return formatter
     }()
 
-    var body: some View {
-        ScrollViewReader { proxy in
-            List {
-                headerSection
+    private var allTitles: [ArkFileLibraryContentItem] { sections.flatMap(\.items) }
 
-                if visibleSections.isEmpty {
-                    ContentUnavailableView(
-                        searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            ? "No downloads here yet" : "No matching titles",
-                        systemImage: searchText.isEmpty ? "books.vertical" : "magnifyingglass",
-                        description: Text(searchText.isEmpty
-                            ? "Choose All content to find titles and maps to download."
-                            : "Try another title, topic, or region.")
-                    )
-                    .listRowBackground(Color.clear)
-                } else if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || selectedGroup != nil {
-                    Section {
-                        ForEach(visibleSections.flatMap { visibleItems(in: $0) }) { item in
-                            itemRow(item)
-                                .id(item.id)
-                                .listRowBackground(rowBackground(for: item))
-                        }
-                    } header: {
-                        Text("\(visibleSections.reduce(0) { $0 + visibleItems(in: $1).count }) titles")
-                    }
-                } else {
-                    ForEach(visibleSections) { section in
-                        Section {
-                            if expandedSectionIDs.contains(section.id) {
-                                ForEach(visibleItems(in: section)) { item in
-                                    itemRow(item)
-                                        .id(item.id)
-                                        .listRowBackground(rowBackground(for: item))
-                                }
-                            }
-                        } header: {
-                            sectionHeader(section)
-                        }
-                    }
+    private var libraryNavigation: some View {
+        browser
+            .navigationDestination(for: ArkFileLibraryRoute.self, destination: destination)
+            .sheet(item: $selectedPlan) { plan in
+                ArkFileStarterPackReviewView(plan: plan)
+            }
+            .confirmationDialog("Download this title?", isPresented: Binding(
+                get: { legacyConfirmation != nil },
+                set: { if !$0 { legacyConfirmation = nil } }
+            ), presenting: legacyConfirmation) { item in
+                Button("Download") { confirmLegacyDownload(item) }
+                Button("Cancel", role: .cancel) {}
+            } message: { item in
+                Text("\(libraryTitle(for: item)) · \(Self.byteFormatter.string(fromByteCount: item.sizeBytes))")
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .arkFileGoHome)) { _ in
+                libraryScene?.reset()
+                if dismissOnOpen { dismiss() }
+            }
+            .onChange(of: isAwaitingRestoreOutcome) { _, awaiting in
+                if awaiting, let id = purchaseTitleID {
+                    libraryScene?.checkout = .init(titleID: id, afterRestore: pendingPurchaseTierAfterRestore,
+                                                  origin: position(anchor: id))
+                } else if !awaiting {
+                    libraryScene?.checkout = nil
                 }
             }
-            .listStyle(.insetGrouped)
-            .accessibilityIdentifier("arkfile_downloads_root")
-            .searchable(
-                text: $searchText,
-                placement: .navigationBarDrawer(displayMode: .always),
-                prompt: "Search ArkFile content"
-            )
-            .navigationTitle(selectedGroup?.displayName ?? contentManagerTitle)
-            .navigationBarTitleDisplayMode(.inline)
-            .task {
-                await load()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .arkFileContentReleaseChanged)) { _ in
-                catalog = ArkFileContentReleaseProvider.shared.discoveryCatalog
-                rebuildSections()
-                Task { await contentLibrary.refresh() }
-            }
-            .onChange(of: contentLibrary.categories) { _, _ in
-                rebuildSections()
-                Task { await refreshAvailableBytes() }
-            }
-            .onChange(of: lockedResolutionInput) { _, _ in
+            .onChange(of: updates.generation) { _, _ in
+                refreshCatalog()
                 rebuildSections()
             }
-            .onChange(of: contentLibrary.libraryCategories) { _, _ in
-                rebuildSections()
-            }
-            .onChange(of: pendingScrollTargetItemID) { _, itemID in
-                scrollToTargetItem(itemID, proxy: proxy)
-            }
-        }
+    }
+
+    private var browserWithAlerts: some View {
+        libraryNavigation
         .arkFileRestoreOutcomePrompt(
             installer: liteInstaller,
             isAwaitingOutcome: $isAwaitingRestoreOutcome,
             chooseDownloads: chooseDownloadsAfterRestore,
             successActionTitle: restoreSuccessActionTitle,
-            cancel: { pendingPurchaseTierAfterRestore = nil }
+            cancel: {
+                pendingPurchaseTierAfterRestore = nil
+                purchaseTitleID = nil
+            }
         )
-        .confirmationDialog(
-            "Remove \(itemPendingRemoval?.displayName ?? "this title") from this device?",
-            isPresented: Binding(
-                get: { itemPendingRemoval != nil },
-                set: { if !$0 { itemPendingRemoval = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            Button(itemPendingRemoval?.isNoLongerDistributedByArkFile == true ? "Permanently Remove" : "Remove Download", role: .destructive) {
-                if let item = itemPendingRemoval {
-                    removeItem(item)
-                }
-                itemPendingRemoval = nil
-            }
-            Button("Cancel", role: .cancel) {
-                itemPendingRemoval = nil
-            }
-        } message: {
-            Text(removalMessage(for: itemPendingRemoval))
-        }
-        .confirmationDialog(
-            "Remove stopped download?",
-            isPresented: $showRemoveStoppedDownloadConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button("Remove stopped download", role: .destructive) {
-                _ = liteInstaller.cancelPausedDownloadRequest()
-            }
-            Button("Keep", role: .cancel) {}
-        } message: {
-            Text("This removes the stopped request. Downloaded titles stay available, and unfinished data is kept for a later retry. Other queued titles stay paused until you resume them.")
-        }
-        .confirmationDialog(
-            "Cancel \(liteInstaller.currentDownloadDisplayName ?? "this title") download?",
-            isPresented: $showCancelCurrentDownloadConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button("Cancel & Remove Partial", role: .destructive) {
-                cancelCurrentDownload()
-            }
-            Button("Keep Downloading", role: .cancel) {}
-        } message: {
-            Text(cancelCurrentDownloadMessage)
-        }
         .alert(
             "Use Cellular Data?",
             isPresented: Binding(
@@ -232,17 +435,6 @@ struct ArkFileContentBrowserView: View {
             Text("This continues only your stopped download selection. Cellular, hotspot, or Low Data Mode can use a large amount of data and may incur charges. Other queued downloads still use Wi-Fi by default.")
         }
         .alert(
-            "Could Not Remove",
-            isPresented: Binding(
-                get: { removalError != nil },
-                set: { if !$0 { removalError = nil } }
-            )
-        ) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(removalError ?? "")
-        }
-        .alert(
             "Could Not Open",
             isPresented: Binding(
                 get: { openError != nil },
@@ -253,6 +445,10 @@ struct ArkFileContentBrowserView: View {
         } message: {
             Text(openError ?? "")
         }
+    }
+
+    private var browserWithSelections: some View {
+        browserWithAlerts
         .sheet(isPresented: $showEssentialsSelectionReview) {
             NavigationStack {
                 ArkFileEssentialsSelectionReviewView(
@@ -291,19 +487,30 @@ struct ArkFileContentBrowserView: View {
                 )
             }
         }
-        .navigationDestination(item: $detailItem) { selected in
-            titleDetail(for: sections.flatMap(\.items).first { $0.id == selected.id } ?? selected)
-        }
         .sheet(item: $releaseDownloadTarget) { target in
             NavigationStack {
-                ArkFileContentUpdatesView(initialTargetRelativePath: target.path)
+                ArkFileContentUpdatesView(initialTargetRelativePath: target.path,
+                                          reviewTargetOnOpen: target.path != nil && !target.repair,
+                                          repairRequested: target.repair)
                     .toolbar { ToolbarItem(placement: .confirmationAction) {
                         Button("Done") { releaseDownloadTarget = nil }
                     } }
             }
         }
-        .sheet(isPresented: $showPackComparison) {
-            packComparisonSheet
+    }
+
+    var body: some View {
+        browserWithSelections
+        .sheet(isPresented: $showPackComparison, onDismiss: comparisonDismissed) {
+            ArkFileTitleComparisonSheet(
+                catalog: catalog,
+                items: sections.flatMap(\.items),
+                focus: comparisonFocus,
+                targetTitle: detailItem.map { libraryTitle(for: $0) }
+            ) { action, tier in
+                pendingComparisonAction = (action, tier)
+                showPackComparison = false
+            }
         }
         .alert(
             "Purchase Status",
@@ -333,52 +540,672 @@ struct ArkFileContentBrowserView: View {
         }
     }
 
+    @ViewBuilder
+    private var browser: some View {
+        ScrollViewReader { proxy in
+            Group {
+                if let initialPage {
+                    libraryPage(initialPage)
+                } else {
+                    List {
+                        if isLoadingLibrary {
+                            ProgressView("Opening library…")
+                                .frame(maxWidth: .infinity, minHeight: 100)
+                                .listRowBackground(Color.clear)
+                        } else {
+                            libraryContent
+                        }
+                    }
+                    .listStyle(.insetGrouped)
+                    .listSectionSpacing(.compact)
+                    .scrollContentBackground(.hidden)
+                    .background(Color.arkAppBackground)
+                    .accessibilityIdentifier("arkfile_downloads_root")
+                    .searchable(text: $searchText, isPresented: $focusSearch,
+                                placement: .navigationBarDrawer(displayMode: .always),
+                                prompt: "Search Library")
+                    .arkHorizonTitle("Library")
+                }
+            }
+            .task {
+                network.startMonitoring()
+                if isLoadingLibrary { await load() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .arkFileContentReleaseChanged)) { _ in
+                refreshCatalog()
+                rebuildSections()
+                Task { await contentLibrary.refresh() }
+            }
+            .onChange(of: contentLibrary.categories) { _, _ in
+                rebuildSections()
+                Task { await refreshAvailableBytes() }
+            }
+            .onChange(of: lockedResolutionInput) { _, _ in rebuildSections() }
+            .onChange(of: contentLibrary.libraryCategories) { _, _ in rebuildSections() }
+            .onChange(of: pendingScrollTargetItemID) { _, itemID in
+                if page == nil { scrollToTargetItem(itemID, proxy: proxy) }
+            }
+        }
+    }
+
+    @ViewBuilder private func destination(_ route: ArkFileLibraryRoute) -> some View {
+        switch route {
+        case .page(let page): libraryPage(page)
+        case .detail(let item): detailDestination(item)
+        case .reader(let reader): documentReader(reader)
+        case .updates:
+            ArkFileContentUpdatesView(openSaved: { item in
+                if item.type == .map {
+                    NotificationCenter.default.post(name: .arkFileOpenMapRegion, object: nil,
+                        userInfo: ["relativePath": item.relativePath, "showDownloads": false])
+                } else {
+                    openLocal(item, nil)
+                }
+            })
+        case .guide(let section, let block):
+            ArkFileSurvivalGuideView(initialSectionID: section, initialBlockID: block)
+                .environment(\.arkFieldUsesLibraryPath, true)
+        case .tool(let id):
+            ArkFilePreparednessToolkitView(selectedViewID: id)
+                .environment(\.arkFieldUsesLibraryPath, true)
+        case .field(let page):
+            page.environment(\.arkFieldUsesLibraryPath, true)
+        }
+    }
+
+    private func documentReader(_ destination: ArkFileContentReaderDestination) -> some View {
+        ArkFileContentViewer(item: destination.item, initialBookmark: destination.bookmark,
+                             openContentItem: openLocal, returnsToLibrary: true)
+            .id(destination.id)
+    }
+
+    @ViewBuilder private func detailDestination(_ selected: ArkFileLibraryContentItem) -> some View {
+        if let current = sections.lazy.flatMap(\.items).first(where: { $0.id == selected.id }) {
+            if downloadUnavailable(current) {
+                ArkFileContentUpdatesView(initialTargetRelativePath: current.relativePath)
+            } else {
+                titleDetail(for: current)
+            }
+        } else {
+            ContentUnavailableView("Title unavailable", systemImage: "books.vertical",
+                description: Text("Return to the library to choose another title."))
+        }
+    }
+
     private var isSearchingLibrary: Bool {
         !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private var headerSection: some View {
+    @ViewBuilder
+    private var libraryContent: some View {
+        let candidates = sections.filter { selectedGroup == nil || $0.group == selectedGroup }.flatMap(\.items)
+        let visible = ArkFileLibraryDiscovery.matchingItems(candidates, filter: libraryFilter, query: "")
         Section {
-            VStack(alignment: .leading, spacing: 12) {
-                if !isSearchingLibrary {
-                    Label(
-                        "Your library, your choice",
-                        systemImage: usesManagementPresentation ? "internaldrive" : "rectangle.grid.1x2"
-                    )
-                        .font(.headline)
-                        .foregroundStyle(Color.arkTextPrimary)
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 12) {
-                            installedMetric
-                            freeSpaceMetric
-                        }
-                        VStack(spacing: 8) {
-                            installedMetric
-                            freeSpaceMetric
+            if !isSearchingLibrary {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) { libraryLinks }
+                    VStack(spacing: 0) { libraryLinks }
+                }
+            }
+            libraryFilterControl
+            if let selectedGroup {
+                Button("Show all topics instead of \(selectedGroup.displayName)") { self.selectedGroup = nil }
+                    .frame(minHeight: 48)
+            }
+        }
+        .listRowBackground(Color.arkAppSurface)
+        .listRowSeparator(.hidden)
+        .listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 7, trailing: 12))
+        if isSearchingLibrary {
+            searchResults(in: visible)
+        } else {
+            if libraryFilter != .includedSamples, selectedGroup == nil {
+                situationsSection
+            }
+            topicSections(visible)
+            if libraryFilter == .allContent && selectedGroup == nil && !newTitleIDs.isEmpty {
+                Section { libraryLink(.newTitles, symbol: "sparkles") }
+                    .listRowBackground(Color.arkAppSurface)
+            }
+        }
+    }
+
+    @ViewBuilder private var libraryLinks: some View {
+        libraryLink(.saved, symbol: "bookmark")
+        libraryLink(.downloads, symbol: hasActivity ? "arrow.down.circle.fill" : "arrow.down.circle")
+    }
+
+    private func libraryLink(_ destination: ArkFileLibraryPage, symbol: String) -> some View {
+        Button { path.append(.page(destination)) } label: {
+            HStack(spacing: 8) {
+                if dynamicTypeSize < .accessibility2 {
+                    Image(systemName: symbol).accessibilityHidden(true)
+                }
+                Text(destination.title)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .font(.body.weight(.semibold))
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .foregroundStyle(Color.arkInteractiveForeground)
+        .accessibilityIdentifier("arkfile_library_\(destination.title.lowercased().replacingOccurrences(of: " ", with: "_"))")
+    }
+
+    private var situationsSection: some View {
+        Section {
+            let packs = allSituations ? ArkFileStarterPack.allCases : [.emergency, .power]
+            ForEach(packs) { pack in situationLink(pack) }
+            Button(allSituations ? "Show fewer" : "All \(ArkFileStarterPack.allCases.count) situations") {
+                allSituations.toggle()
+            }
+            .font(.body.weight(.semibold))
+            .foregroundStyle(Color.arkInteractiveForeground)
+            .frame(minHeight: 48)
+            .accessibilityIdentifier("arkfile_library_situations")
+        } header: { shelfTitle("Browse by situation") }
+        .listRowBackground(Color.arkAppSurface)
+        .listRowInsets(EdgeInsets(top: 1, leading: 16, bottom: 1, trailing: 16))
+    }
+
+    private func situationLink(_ pack: ArkFileStarterPack) -> some View {
+        Button { path.append(.page(.situation(pack))) } label: {
+            HStack(spacing: 12) {
+                if !dynamicTypeSize.isAccessibilitySize {
+                    Image(systemName: pack.symbol).foregroundStyle(Color.arkEmber)
+                        .frame(width: 24).accessibilityHidden(true)
+                }
+                Text(pack.title).font(.headline).foregroundStyle(Color.arkTextPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Image(systemName: "chevron.right").font(.footnote.bold()).accessibilityHidden(true)
+            }
+            .frame(minHeight: 50).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("arkfile_library_situation_\(pack.rawValue)")
+    }
+
+    private func shelfTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.system(.title3, design: .serif, weight: .bold))
+            .foregroundStyle(Color.arkTextPrimary)
+            .textCase(nil)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    @ViewBuilder private func topicSections(_ visible: [ArkFileLibraryContentItem]) -> some View {
+        let grouped = ArkFileLibraryTopic.shelves(visible)
+        if visible.isEmpty {
+            expandScope
+        } else {
+            Section {
+                ForEach(ArkFileLibraryTopic.allCases) { topic in
+                    if let items = grouped[topic] {
+                        sectionHeader(topic, items: items)
+                        if expandedSectionIDs.contains(topic.id) {
+                            itemRows(ArkFileLibraryTopic.readingOrder(items), topic: topic)
                         }
                     }
-                    Text(
-                        packStateLine + ". Choose what stays on this device. Downloaded titles work offline."
-                    )
-                        .font(.caption)
-                        .foregroundStyle(Color.arkTextMuted)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
-                NavigationLink {
-                    ArkFileContentUpdatesView()
+            } header: { shelfTitle("Browse by topic") }
+            .listRowBackground(Color.arkAppSurface)
+            .listRowInsets(EdgeInsets(top: 5, leading: 14, bottom: 5, trailing: 12))
+        }
+    }
+
+    @ViewBuilder private func searchResults(in items: [ArkFileLibraryContentItem]) -> some View {
+        let suggestions = ArkFileUnifiedSearchProvider.suggestions(for: searchText)
+        let related = Set(suggestions.packs.flatMap { situations.paths[$0] ?? [] })
+        let direct = items.filter { item in
+            ArkFileLibraryDiscovery.includes(item, filter: .allContent, query: searchText) ||
+                situations.collectionTitles[item.id].map { ArkFileLibraryDiscovery.matches(searchText, in: $0) } == true
+        }
+        let exact = direct.filter { item in
+            guard item.isInstalled || item.isSampleContent else { return false }
+            let name = libraryTitle(for: item)
+            return searchText.split(whereSeparator: \.isWhitespace).count >= 2
+                && name.localizedCaseInsensitiveContains(searchText)
+        }
+        let pinned = Set(exact.map(\.id))
+        let matches = items.filter { !pinned.contains($0.id) && related.contains($0.id) }
+            + direct.filter { !pinned.contains($0.id) && !related.contains($0.id) }
+        guideLinks(suggestions.guideSections)
+        if !exact.isEmpty {
+            Section("Ready offline") { itemRows(ArkFileLibraryTopic.readingOrder(exact)) }
+        }
+        if !suggestions.packs.isEmpty {
+            Section("Situations") { ForEach(suggestions.packs) { pack in situationLink(pack) } }
+                .listRowBackground(Color.arkAppSurface)
+        }
+        if !suggestions.tools.isEmpty {
+            Section("Free tools · Works offline") {
+                ForEach(suggestions.tools) { tool in
+                    NavigationLink(value: ArkFileLibraryRoute.tool(tool.routeID)) {
+                        Label(tool.title, systemImage: tool.systemImage).frame(minHeight: 48)
+                    }
+                }
+            }
+            .listRowBackground(Color.arkAppSurface)
+        }
+        if matches.isEmpty {
+            if exact.isEmpty { expandScope }
+            else if libraryFilter != .allContent || selectedGroup != nil { searchAllButton }
+        } else {
+            Section("Titles & maps") {
+                itemRows(ArkFileLibraryTopic.readingOrder(matches.filter { related.contains($0.id) }))
+                itemRows(ArkFileLibraryTopic.readingOrder(matches.filter { !related.contains($0.id) }))
+            }
+            if libraryFilter != .allContent || selectedGroup != nil { searchAllButton }
+        }
+    }
+
+    @ViewBuilder private func guideLinks(_ links: [ArkFileGuideSearchMatch]) -> some View {
+        if !links.isEmpty {
+            Section("Free Survival Guide · Works offline") {
+                ForEach(links, id: \.routeID) { match in
+                    NavigationLink(value: ArkFileLibraryRoute.guide(match.id, match.blockID)) {
+                        Label(match.title, systemImage: "book")
+                            .foregroundStyle(Color.arkInteractiveForeground).frame(minHeight: 48)
+                    }
+                    .accessibilityIdentifier("arkfile_library_guide_\(match.blockID ?? match.id)")
+                }
+            }
+            .listRowBackground(Color.arkAppSurface)
+        }
+    }
+
+    private var searchAllButton: some View {
+        Button(isSearchingLibrary ? "Search all titles" : "Show all titles") {
+            selectedGroup = nil
+            libraryFilter = .allContent
+        }
+        .frame(minHeight: 48)
+        .accessibilityIdentifier("arkfile_library_search_all")
+    }
+
+    private var expandScope: some View {
+        Section {
+            Text(libraryFilter == .onDevice ? "No matching titles on this device."
+                 : libraryFilter == .includedSamples ? "No matching samples." : "No matching titles or maps.")
+            if libraryFilter != .allContent || selectedGroup != nil { searchAllButton }
+        }
+        .listRowBackground(Color.arkAppSurface)
+    }
+
+    @ViewBuilder private func libraryPage(_ destination: ArkFileLibraryPage) -> some View {
+        switch destination {
+        case .downloads:
+            pageList(.downloads)
+                .confirmationDialog(
+                    "Remove stopped download?",
+                    isPresented: $showRemoveStoppedDownloadConfirmation,
+                    titleVisibility: .visible
+                ) {
+                    Button("Remove stopped download", role: .destructive) {
+                        _ = liteInstaller.cancelPausedDownloadRequest()
+                    }
+                    Button("Keep", role: .cancel) {}
+                } message: {
+                    Text("This removes the stopped request. Downloaded titles stay available, and unfinished data is kept for a later retry. Other queued titles stay paused until you resume them.")
+                }
+                .confirmationDialog(
+                    "Cancel \(liteInstaller.currentDownloadDisplayName ?? "this title") download?",
+                    isPresented: $showCancelCurrentDownloadConfirmation,
+                    titleVisibility: .visible
+                ) {
+                    Button("Cancel & Remove Partial", role: .destructive) {
+                        cancelCurrentDownload()
+                    }
+                    Button("Keep Downloading", role: .cancel) {}
+                } message: {
+                    Text(cancelCurrentDownloadMessage)
+                }
+        case .storage:
+            storageList
+        default:
+            pageList(destination)
+        }
+    }
+
+    private var storageList: some View {
+        pageList(.storage)
+            .alert(
+                "Remove \(itemPendingRemoval?.displayName ?? "this title") from this device?",
+                isPresented: Binding(
+                    get: { itemPendingRemoval != nil },
+                    set: { if !$0 { itemPendingRemoval = nil } }
+                ),
+                presenting: itemPendingRemoval
+            ) { selection in
+                Button(selection.permanent ? "Permanently Remove" : "Remove Download", role: .destructive) {
+                    removeItem(selection)
+                    itemPendingRemoval = nil
+                }
+                Button("Cancel", role: .cancel) { itemPendingRemoval = nil }
+            } message: { selection in
+                Text(selection.warning)
+            }
+            .alert(
+                "Could Not Remove",
+                isPresented: Binding(
+                    get: { removalError != nil },
+                    set: { if !$0 { removalError = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(removalError ?? "")
+            }
+            .navigationDestination(isPresented: $showReadiness) {
+                ArkFileOfflineReadinessView(autoRunQuickCheck: false, presentationRequestID: nil)
+            }
+    }
+
+    private func pageList(_ destination: ArkFileLibraryPage) -> some View {
+        ScrollViewReader { proxy in
+            List {
+                if isLoadingLibrary {
+                    ProgressView("Opening…")
+                } else {
+                    switch destination {
+                    case .saved: savedContent
+                    case .situation(let pack): situation(pack)
+                    case .downloads: downloadsContent
+                    case .storage: storageContent
+                    case .newTitles:
+                        itemRows(ArkFileLibraryTopic.readingOrder(allTitles.filter { newTitleIDs.contains($0.id) }))
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .listSectionSpacing(.compact)
+            .scrollContentBackground(.hidden)
+            .background(Color.arkAppBackground)
+            .arkHorizonTitle(destination.title)
+            .task(id: updates.isBusy) {
+                if destination == .storage { await refreshStorage() }
+            }
+            .onAppear {
+                if let anchor = pendingScrollTargetItemID {
+                    scrollToTargetItem(anchor, proxy: proxy)
+                }
+            }
+            .onChange(of: pendingScrollTargetItemID) { _, id in scrollToTargetItem(id, proxy: proxy) }
+        }
+    }
+
+    @ViewBuilder private func situation(_ pack: ArkFileStarterPack) -> some View {
+        let items = situations.items(for: pack, in: allTitles)
+        let visible = ArkFileLibraryDiscovery.matchingItems(items, filter: libraryFilter, query: "")
+        guideLinks(ArkFileUnifiedSearchProvider.guideLinks(for: [pack]))
+        Section {
+            if visible.isEmpty {
+                Text(items.isEmpty ? "No titles available in this collection." : "No matching titles on this device.")
+            } else {
+                itemRows(visible)
+            }
+            if visible.count < items.count { searchAllButton }
+        } header: { shelfTitle("In this collection") }
+        .listRowBackground(Color.arkAppSurface)
+        if bulkSelectionTier != nil, libraryFilter == .allContent,
+           items.contains(where: { !$0.isInstalled }), !updates.isBusy, !updates.canResume {
+            Button {
+                selectedPlan = ArkFileStarterPackPlan.currentPlans().first { $0.pack == pack }
+                if selectedPlan == nil { openError = "Choose an available title above to review its download." }
+            } label: {
+                Label("Choose titles to download", systemImage: "arrow.down.circle").frame(minHeight: 48)
+            }
+            .listRowBackground(Color.arkAppSurface)
+        }
+    }
+
+    @ViewBuilder private var savedContent: some View {
+        let device = ArkFileBrowserDeviceContents(items: allTitles)
+        let starred = device.favoriteTitles(savedPaths: favorites.relativePaths)
+        Section {
+            if starred.isEmpty { Text("Use the star in a reader to save a favorite title.") }
+            itemRows(starred)
+        } header: { shelfTitle("Favorites") }
+        .listRowBackground(Color.arkAppSurface)
+        Section {
+            if bookmarks.bookmarks.isEmpty { Text("Bookmark a page or article to return to it here.") }
+            ForEach(bookmarks.bookmarks) { bookmark in
+                Button { openSaved(bookmark) } label: {
+                    savedLabel(bookmark, symbol: "bookmark.fill")
+                }
+                .accessibilityIdentifier("arkfile_library_bookmark_\(bookmark.id)")
+                .id(bookmark.id)
+                .buttonStyle(.plain)
+            }
+        } header: { shelfTitle("Bookmarks") }
+        .listRowBackground(Color.arkAppSurface)
+        let entries = readingHistory.availableEntries(in: contentLibrary.allItems)
+        if !entries.isEmpty {
+            Section {
+                ForEach(entries) { entry in
+                    Button { openSaved(entry) } label: {
+                        savedLabel(entry, symbol: "book")
+                    }
+                    .accessibilityIdentifier("arkfile_library_recent_\(entry.id)")
+                    .id("recent-" + entry.id)
+                    .buttonStyle(.plain)
+                }
+            } header: { shelfTitle("Continue Reading") }
+            .listRowBackground(Color.arkAppSurface)
+        }
+    }
+
+    private func savedLabel(_ entry: ArkFileContentBookmark, symbol: String) -> some View {
+        let reading = ArkFileHomeReadingPresentation.saved(entry)
+        return shortcutLabel(reading.title, subtitle: reading.subtitle, symbol: symbol)
+    }
+
+    private func shortcutLabel(_ title: String, subtitle: String?, symbol: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: symbol)
+                .foregroundStyle(Color.arkEmber)
+                .frame(width: 24)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.headline)
+                    .foregroundStyle(Color.arkTextPrimary)
+                if let subtitle {
+                    Text(subtitle).font(.subheadline).foregroundStyle(Color.arkTextMuted)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color.arkTextMuted)
+                .accessibilityHidden(true)
+        }
+        .multilineTextAlignment(.leading)
+        .frame(minHeight: 48)
+        .contentShape(Rectangle())
+    }
+
+    private func openSaved(_ entry: ArkFileContentBookmark) {
+        guard let item = ArkFileSavedContentIdentity.item(for: entry, in: contentLibrary.allItems) else {
+            openError = "\(entry.fileName) is no longer on this device. Your saved place is kept. Look in Library to download it."
+            return
+        }
+        openLocal(item, entry)
+    }
+
+    private func itemRows(_ items: [ArkFileLibraryContentItem], topic: ArkFileLibraryTopic? = nil) -> some View {
+        ForEach(items) { item in
+            let secondary = topic != nil && topic != ArkFileLibraryTopic.topic(for: item)
+            itemRow(item)
+                .id(secondary ? "\(topic?.id ?? "")-\(item.id)" : item.id)
+                .listRowBackground(rowBackground(for: item))
+        }
+    }
+
+    private var hasActivity: Bool {
+        updates.isBusy || updates.canResume || liteInstaller.isBusy ||
+        liteInstaller.canCancelPausedDownloadRequest || liteInstaller.queuedDownloadCount > 0
+    }
+
+    @ViewBuilder private var downloadsContent: some View {
+        if let journal = updates.journal, !journal.isTerminal {
+            ArkFileCurrentDownloadSection(journal: journal)
+        }
+        if liteInstaller.queuedDownloadCount > 0 || liteInstaller.isBusy ||
+            liteInstaller.canCancelPausedDownloadRequest || blocksForAppleAccountCheck {
+            installerControls
+        }
+        Section {
+            if let tier = bulkSelectionTier, !updates.isBusy, !updates.canResume, !liteInstaller.isBusy,
+               !liteInstaller.canCancelPausedDownloadRequest {
+                addMultipleButton(tier: tier)
+            } else if bulkSelectionTier == nil && !hasLocalPaidContent && !hasActivity && !blocksForAppleAccountCheck {
+                Button {
+                    comparisonFocus = .general
+                    showPackComparison = true
                 } label: {
-                    Label("Content Updates & Editions", systemImage: "arrow.triangle.2.circlepath")
-                        .frame(minHeight: 44)
+                    shortcutLabel("See libraries and prices",
+                        subtitle: "Your free samples are ready. Choose a library to download more titles.",
+                        symbol: "books.vertical")
                 }
-                .accessibilityIdentifier("arkfile_downloads_content_updates")
-                libraryFilterControl
-                if selectedGroup != nil {
-                    Button("Show all categories") { selectedGroup = nil }
-                        .font(.subheadline)
-                        .foregroundStyle(Color.arkInteractiveForeground)
-                        .frame(minHeight: 44)
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("arkfile_downloads_see_prices")
+            }
+            Button { path.append(.updates) } label: {
+                shortcutLabel("Updates", subtitle: nil, symbol: "arrow.triangle.2.circlepath")
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("arkfile_downloads_content_updates")
+            Button { path.append(.page(.storage)) } label: {
+                shortcutLabel("Manage storage",
+                              subtitle: storageSummary(ArkFileBrowserDeviceContents(items: allTitles)),
+                              symbol: "internaldrive")
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("arkfile_manage_storage")
+        }
+        .listRowBackground(Color.arkAppSurface)
+    }
+
+    @ViewBuilder private var storageContent: some View {
+        let device = ArkFileBrowserDeviceContents(items: allTitles)
+        Section {
+            Text(storageSummary(device)).font(.body.weight(.medium))
+            Text("Removing a download frees space on this device. Your purchase and saved places stay with you.")
+                .foregroundStyle(Color.arkTextPrimary)
+            ArkFileOfflineReadinessCard { showReadiness = true }
+        }
+        .listRowBackground(Color.arkAppSurface)
+        if let journal = updates.journal, journal.removeOnly, !journal.isTerminal {
+            ArkFileCurrentDownloadSection(journal: journal)
+        }
+        if !incompleteMapDownloads.isEmpty {
+            Section("Incomplete maps") {
+                ForEach(incompleteMapDownloads, id: \.itemID) { receipt in
+                    let name = ArkFileContentDisplayName.displayName(for: receipt.catalog.name,
+                        relativePath: receipt.catalog.relativePath)
+                    let size = Self.byteFormatter.string(fromByteCount: receipt.files.reduce(0) { $0 + $1.sizeBytes })
+                    VStack(alignment: .leading) {
+                        Text(name).font(.headline)
+                        Text("Missing shared map files. Go to Map to restore coverage.")
+                        Button(role: .destructive) {
+                            itemPendingRemoval = RemovalSelection(displayName: name,
+                                warning: "Remove the incomplete \(size) regional download? Other maps and saved places are kept.",
+                                permanent: false, receipt: receipt, item: nil)
+                        } label: {
+                            Text("Remove · \(size)").frame(minHeight: 48).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(hasActivity)
+                    }
                 }
-                if blocksForAppleAccountCheck {
+            }
+        }
+        if device.downloads.isEmpty && incompleteMapDownloads.isEmpty {
+            Text("No downloads to remove. The free samples are part of the app.")
+        } else if !device.downloads.isEmpty {
+            Section("Downloads · Largest first") {
+                ForEach(device.downloads) { item in
+                    storageRow(item)
+                }
+            }
+            .listRowBackground(Color.arkAppSurface)
+        }
+    }
+
+    private func refreshStorage() async {
+        guard !updates.isBusy else { return }
+        if let id = removingReceiptID {
+            removingReceiptID = nil
+            if updates.isInstalled(id) || updates.canResume {
+                removalError = updates.message ?? "Check the current removal in Downloads."
+            }
+            await contentLibrary.refresh()
+            rebuildSections()
+        }
+        refreshStorageReceipts()
+        await refreshAvailableBytes()
+    }
+
+    private func refreshStorageReceipts() {
+        let installed = updates.installedItemIDs()
+        let incomplete = updates.incompleteMapIDs(excluding: installed)
+        let listed = Set(allTitles.filter(\.isInstalled).map(\.id))
+        let receipts = updates.installed.values
+        storageReceipts = Dictionary(receipts.filter {
+            installed.contains($0.itemID) || incomplete.contains($0.itemID)
+        }.map {
+            (ArkFileContentReleaseVerifier.canonicalPath($0.catalog.relativePath), $0)
+        }, uniquingKeysWith: { first, _ in first })
+        incompleteMapDownloads = receipts.filter {
+            incomplete.contains($0.itemID) && !listed.contains(ArkFileContentReleaseVerifier.canonicalPath($0.catalog.relativePath))
+                && ArkFileMapRegionIndex.regionID(relativePath: $0.catalog.relativePath) != nil
+        }.sorted { $0.catalog.name.localizedStandardCompare($1.catalog.name) == .orderedAscending }
+    }
+
+    private func storageRow(_ item: ArkFileLibraryContentItem) -> some View {
+        let presentation = ArkFileLockedContentPresentation.resolve(item: item, input: lockedResolutionInput)
+        let shared = item.type == .map && ArkFileMapRegionIndex.regionID(relativePath: item.relativePath) == nil
+        let size = Self.byteFormatter.string(fromByteCount: item.sizeBytes)
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(libraryTitle(for: item)).font(.headline)
+                .fixedSize(horizontal: false, vertical: true)
+            if shared {
+                Text("\(size) · Shared map files. Manage regional coverage in Map.")
+            } else if canRemove(item, presentation: presentation) {
+                if item.isNoLongerDistributedByArkFile {
+                    Text("This edition is no longer available to download.").font(.body.weight(.medium))
+                }
+                Button(role: .destructive) {
+                    let receipt = storageReceipts[item.id]
+                    let unavailable = item.isNoLongerDistributedByArkFile || unavailablePaths.contains(item.id)
+                        || (receipt != nil && !ArkFileEditionReviewPolicy.canOfferRepair(path: item.relativePath))
+                    let warning = unavailable && !item.isNoLongerDistributedByArkFile
+                        ? "This title may no longer be available. Removing the \(size) copy could mean losing access to it."
+                        : removalMessage(for: item)
+                    itemPendingRemoval = RemovalSelection(displayName: libraryTitle(for: item),
+                        warning: warning, permanent: unavailable, receipt: receipt, item: item)
+                } label: {
+                    Text("Remove · \(size)").frame(minHeight: 48).contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Remove \(libraryTitle(for: item)) from this device, \(size)")
+                .accessibilityHint("Asks for confirmation.")
+                .accessibilityIdentifier("arkfile_downloads_remove_\(item.id)")
+            } else {
+                Text(size)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var installerControls: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 8) {
+                if blocksForAppleAccountCheck && !updates.canResume {
                     ArkFileApplePurchaseCheckingView(
                         isBusy: liteInstaller.isBusy,
                         checkAppleAccount: {
@@ -390,12 +1217,12 @@ struct ArkFileContentBrowserView: View {
                     Label("\(liteInstaller.queuedDownloadCount) queued", systemImage: "clock")
                         .font(.subheadline)
                         .foregroundStyle(Color.arkTextMuted)
-                    if !liteInstaller.isBusy && !liteInstaller.canCancelPausedDownloadRequest {
+                    if !liteInstaller.isBusy && !updates.canResume && !liteInstaller.canCancelPausedDownloadRequest {
                         Button("Resume downloads") { liteInstaller.resumeQueuedDownloads() }
                             .frame(minHeight: 44)
                     }
                 }
-                if liteInstaller.canCancelPausedDownloadRequest {
+                if liteInstaller.canCancelPausedDownloadRequest && !updates.canResume {
                     VStack(alignment: .leading, spacing: 8) {
                         Label("Download stopped", systemImage: "pause.circle")
                             .font(.subheadline.weight(.semibold))
@@ -438,18 +1265,16 @@ struct ArkFileContentBrowserView: View {
                 if liteInstaller.canPauseLiteDownload {
                     downloadInterruptionControls
                 }
-                if !isSearchingLibrary, let tier = bulkSelectionTier {
-                    addMultipleButton(tier: tier)
-                }
             }
+            .buttonStyle(.borderless)
             .listRowBackground(Color.clear)
             .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4))
         }
     }
 
     private var libraryFilterPicker: some View {
-        Picker("Library content", selection: $libraryFilter) {
-            ForEach(ArkFileLibraryFilter.allCases) { filter in
+        Picker("Show", selection: $libraryFilter) {
+            ForEach([ArkFileLibraryFilter.allContent, .onDevice, .includedSamples]) { filter in
                 Text(filter.title).tag(filter)
             }
         }
@@ -459,7 +1284,7 @@ struct ArkFileContentBrowserView: View {
 
     @ViewBuilder
     private var libraryFilterControl: some View {
-        if dynamicTypeSize.isAccessibilitySize {
+        if dynamicTypeSize >= .xxLarge {
             libraryFilterPicker.pickerStyle(.menu).frame(minHeight: 44)
         } else {
             libraryFilterPicker.pickerStyle(.segmented)
@@ -522,49 +1347,20 @@ struct ArkFileContentBrowserView: View {
         .accessibilityHint("Stops the current title and removes its unfinished data after confirmation.")
     }
 
-    private var installedMetric: some View {
-        let summary = ArkFileDownloadManagerInstalledSummary.make(items: sections.flatMap(\.items))
-        return metric(
-            "On this device",
-            value: summary.countSummary,
-            detail: summary.installedTitleBytes > 0
-                ? "\(Self.byteFormatter.string(fromByteCount: summary.installedTitleBytes)) in downloaded titles"
-                : nil
-        )
-    }
-
-    private var freeSpaceMetric: some View {
-        metric(
-            "Free space",
-            value: availableBytes.map(Self.byteFormatter.string(fromByteCount:)) ?? "Unknown"
-        )
-    }
-
-    private func metric(_ title: String, value: String, detail: String? = nil) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.caption2)
-                .foregroundStyle(Color.arkTextMuted)
-            Text(value)
-                .font(.subheadline)
-                .fontWeight(.semibold)
-                .monospacedDigit()
-                .foregroundStyle(Color.arkTextPrimary)
-            if let detail {
-                Text(detail)
-                    .font(.caption2)
-                    .monospacedDigit()
-                    .foregroundStyle(Color.arkTextMuted)
-            }
+    private func storageSummary(_ device: ArkFileBrowserDeviceContents) -> String {
+        var parts = [String]()
+        if let tier = bulkSelectionTier {
+            parts.append(ArkFileContentPackDisplayName.libraryName(for: tier))
+        } else if !device.samples.isEmpty {
+            parts.append(device.samples.count == 1 ? "1 free sample" : "\(device.samples.count) free samples")
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
-        .background(Color.arkAppSurface)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(Color.arkAppBorder, lineWidth: 1)
+        if !device.downloads.isEmpty {
+            parts.append("\(Self.byteFormatter.string(fromByteCount: device.downloadBytes)) downloaded")
         }
+        if let availableBytes {
+            parts.append("\(Self.byteFormatter.string(fromByteCount: availableBytes)) free")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func addMultipleButton(tier: ArkFileContentTier) -> some View {
@@ -575,289 +1371,167 @@ struct ArkFileContentBrowserView: View {
                 showEssentialsSelectionReview = true
             }
         } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "checklist")
+            VStack(alignment: .leading, spacing: 3) {
+                Label("Choose Downloads", systemImage: "checklist")
                     .font(.headline)
-                    .foregroundStyle(Color.arkInteractiveForeground)
-                    .frame(width: 34, height: 34)
-                    .background(Color.arkPrimary.opacity(0.12))
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Choose Downloads…")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Color.arkTextPrimary)
-                    Text(
-                        "Pick several titles or categories to download at once."
-                    )
-                    .font(.caption2)
-                    .foregroundStyle(Color.arkTextMuted)
+                Text("Start with a small pack or pick individual titles.")
+                    .font(.caption)
                     .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 8)
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color.arkTextMuted)
             }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.arkAppSurface)
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color.arkAppBorder, lineWidth: 1)
-            }
+            .foregroundStyle(.white)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .padding(.vertical, 4)
         }
-        .buttonStyle(.plain)
-        .accessibilityHint("Adds several titles at once. Downloaded content is not removed.")
+        .buttonStyle(.borderedProminent)
+        .tint(Color.arkPrimary)
+        .accessibilityLabel("Choose Downloads")
+        .accessibilityHint("Start with a small pack or pick individual titles.")
+        .accessibilityIdentifier("arkfile_downloads_choose")
     }
 
-    private func sectionHeader(_ section: ArkFileContentDisplayLibrarySection) -> some View {
-        let isExpanded = expandedSectionIDs.contains(section.id)
+    private func sectionHeader(_ topic: ArkFileLibraryTopic, items: [ArkFileLibraryContentItem]) -> some View {
+        let expanded = expandedSectionIDs.contains(topic.id)
+        let ready = ArkFileLibraryDiscovery.titleCount(items.filter { $0.isInstalled || $0.isSampleContent })
+        let total = ArkFileLibraryDiscovery.titleCount(items)
         return Button {
-            withAnimation(.easeInOut(duration: 0.18)) {
-                if isExpanded {
-                    expandedSectionIDs.remove(section.id)
-                } else {
-                    expandedSectionIDs.insert(section.id)
-                }
-            }
+            if expanded { expandedSectionIDs.remove(topic.id) } else { expandedSectionIDs.insert(topic.id) }
         } label: {
-            HStack(alignment: .center, spacing: 10) {
-                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color.arkTextMuted)
-                    .frame(width: 14)
-                VStack(alignment: .leading, spacing: 3) {
-                    Label(section.group.displayName, systemImage: section.group.systemImage)
-                        .font(.subheadline.weight(.semibold))
-                        .fixedSize(horizontal: false, vertical: true)
-                    sectionSummary(section)
+            HStack(spacing: 12) {
+                if !dynamicTypeSize.isAccessibilitySize {
+                    Image(systemName: topic.symbol).foregroundStyle(Color.arkInteractiveForeground)
+                        .frame(width: 38, height: 38)
+                        .background(Color.arkPrimary.opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
+                        .accessibilityHidden(true)
                 }
-                Spacer(minLength: 0)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(topic.title).font(.headline).foregroundStyle(Color.arkTextPrimary)
+                    Text(ready == total ? "\(ready) ready offline" :
+                            ready == 0 ? (total == 1 ? "1 title" : "\(total) titles") :
+                            "\(ready) of \(total) ready offline")
+                        .font(.subheadline).foregroundStyle(Color.arkInteractiveForeground)
+                }.fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 2)
+                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                    .font(.subheadline.weight(.semibold)).accessibilityHidden(true)
             }
-            .contentShape(Rectangle())
+            .frame(minHeight: 54).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .textCase(nil)
-        .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
+        .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+        .accessibilityIdentifier("arkfile_downloads_category_\(topic.id)")
     }
 
-    private func sectionSummary(_ section: ArkFileContentDisplayLibrarySection) -> some View {
-        ArkFileAvailabilitySummary(counts: ArkFileTitleAvailability.counts(
-            for: visibleItems(in: section), input: lockedResolutionInput
-        ))
-            .font(.caption)
-            .foregroundStyle(Color.arkTextMuted)
-            .fixedSize(horizontal: false, vertical: true)
+    private func libraryTitle(for item: ArkFileLibraryContentItem) -> String {
+        situations.collectionTitles[item.id] ?? ArkFileLibraryDiscovery.displayName(for: item)
     }
 
     private func itemRow(_ item: ArkFileLibraryContentItem) -> some View {
         let presentation = ArkFileLockedContentPresentation.resolve(item: item, input: lockedResolutionInput)
-        return VStack(alignment: .leading, spacing: 10) {
+        let ready = item.isInstalled || item.isSampleContent
+        let title = libraryTitle(for: item)
+        let status = readingStatus(item, presentation)
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+            : AnyLayout(HStackLayout(spacing: 4))
+        return layout {
             Button {
-                showDetails(for: item)
+                if ready { openFromLibrary(item) }
+                else if item.type == .map { showDetails(for: item) }
+                else if presentation.canDownloadOnlyThisTitle, currentRowDownloadState(for: item) == .none,
+                        !downloadUnavailable(item), network.onlineState != .offline {
+                    handleDownloadAction(item, presentation: presentation)
+                } else { showDetails(for: item) }
             } label: {
-                HStack(alignment: .top, spacing: 12) {
-                    Image(systemName: item.type.systemImage)
-                        .font(.title3)
-                        .foregroundStyle(Color.arkInteractiveForeground)
-                        .frame(width: 28)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(ArkFileLibraryDiscovery.displayName(for: item))
-                            .font(.headline)
-                            .foregroundStyle(Color.arkTextPrimary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Text(item.type == .map ? "Regional street map" : itemSubtitle(item))
-                            .font(.subheadline)
-                            .foregroundStyle(Color.arkTextMuted)
-                            .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(title).font(.headline).foregroundStyle(Color.arkTextPrimary)
+                    if item.type == .map, let region = ArkFileLibraryDiscovery.mapRegion(for: item.relativePath) {
+                        Text(region.statesDescription).font(.subheadline).foregroundStyle(Color.arkTextMuted)
                     }
-                    Spacer(minLength: 0)
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color.arkTextMuted)
+                    Label(status, systemImage: ready ? "book" : presentation.statusSystemImage)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Color.arkInteractiveForeground)
+                    if let bytes = updateSizes[item.id], ready {
+                        Text("Update available · \(Self.byteFormatter.string(fromByteCount: bytes))")
+                            .font(.subheadline).foregroundStyle(Color.arkTextPrimary)
+                    }
                 }
-                .frame(minHeight: 44, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityHint(item.type == .map ? "Shows map coverage and download options." : "Shows the title description and download options.")
-
-            Label(presentation.statusTitle, systemImage: presentation.statusSystemImage)
-                .font(.subheadline)
-                .foregroundStyle(presentation.accessState == .locked ? Color.arkLockedForeground : Color.arkTextMuted)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 12) {
-                Text(Self.byteFormatter.string(fromByteCount: item.sizeBytes))
-                    .font(.subheadline)
-                    .monospacedDigit()
-                    .foregroundStyle(Color.arkTextMuted)
-                Spacer(minLength: 0)
-                trailingControl(for: item, presentation: presentation)
-            }
-        }
-        .padding(.vertical, 6)
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            if canRemove(item, presentation: presentation) {
-                Button("Remove", role: .destructive) { itemPendingRemoval = item }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func trailingControl(
-        for item: ArkFileLibraryContentItem,
-        presentation: ArkFileLockedContentPresentation
-    ) -> some View {
-        if presentation.accessState == .sample || presentation.accessState == .installed {
-            Button("Open") { openFromLibrary(item) }
-                .buttonStyle(.borderless)
-                .frame(minHeight: 44)
-                .foregroundStyle(Color.arkInteractiveForeground)
-                .accessibilityLabel("Open \(ArkFileLibraryDiscovery.displayName(for: item))")
-        } else if presentation.accessState == .downloadable {
-            let rowState = currentRowDownloadState(for: item)
-            if rowState == .none {
-                Button {
-                    handleDownloadAction(item, presentation: presentation)
-                } label: {
-                    Label("Download", systemImage: "arrow.down.circle")
+            .accessibilityIdentifier("arkfile_library_title_\(item.id)")
+            .accessibilityHint(ready ? "Opens the saved copy." : "Shows options for this title.")
+            Button { showDetails(for: item) } label: {
+                VStack(spacing: 2) {
+                    Image(systemName: "info.circle").font(.title3)
+                    Text("Details").font(.footnote.weight(.medium))
                 }
-                .buttonStyle(.borderless)
-                .frame(minHeight: 44)
                 .foregroundStyle(Color.arkInteractiveForeground)
-                .disabled(!presentation.canDownloadOnlyThisTitle)
-                .accessibilityLabel("Download \(ArkFileLibraryDiscovery.displayName(for: item))")
-            } else if rowState == .queued {
-                if liteInstaller.isItemQueued(key: item.id) {
-                    Menu {
-                        Button("Remove from queue", role: .destructive) {
-                            liteInstaller.removeQueuedItem(key: item.id)
-                        }
-                    } label: {
-                        Label("Queued", systemImage: "clock")
-                            .frame(minHeight: 44)
-                    }
-                    .accessibilityLabel("\(ArkFileLibraryDiscovery.displayName(for: item)) queued. Queue options")
-                } else {
-                    Label("Waiting in current download", systemImage: "clock")
-                        .font(.subheadline)
-                        .foregroundStyle(Color.arkTextMuted)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            } else if rowState == .waitingToRetry {
-                Button("Resume") { liteInstaller.resumeQueuedDownloads() }
-                    .buttonStyle(.borderless)
-                    .disabled(!presentation.canDownloadOnlyThisTitle || liteInstaller.isBusy)
-                    .frame(minHeight: 44)
-                    .foregroundStyle(Color.arkInteractiveForeground)
-                    .accessibilityLabel("Resume downloads")
-            } else {
-                rowDownloadIndicator(for: rowState)
-                    .accessibilityLabel(rowDownloadAccessibilityLabel(for: rowState, item: item))
+                .frame(minWidth: 54, minHeight: 48).contentShape(Rectangle())
             }
-        } else {
-            Button("Details") {
-                showDetails(for: item)
-            }
-            .accessibilityLabel("\(presentation.statusTitle). Details")
             .buttonStyle(.borderless)
-            .frame(minHeight: 44)
-            .foregroundStyle(Color.arkLockedForeground)
+            .accessibilityLabel("Details for \(title)")
+            .accessibilityIdentifier("arkfile_downloads_details_\(item.id)")
         }
+        .padding(.vertical, 5)
     }
 
-    @ViewBuilder
-    private func rowDownloadIndicator(
-        for state: ArkFileContentBrowserRowDownloadState
-    ) -> some View {
-        HStack(spacing: 6) {
-            switch state {
-            case .none:
-                EmptyView()
-            case .queued:
-                ProgressView()
-                    .controlSize(.small)
-                Text("Queued...")
-                    .fontWeight(.semibold)
-            case .waitingToRetry:
-                Image(systemName: "arrow.clockwise.circle")
-                Text("Ready to retry")
-                    .fontWeight(.semibold)
-            case .downloading(let progress):
-                if let progress {
-                    ProgressView(value: progress)
-                        .frame(width: 42)
-                } else {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-                Text("Downloading")
-            case .checking:
-                ProgressView()
-                    .controlSize(.small)
-                Text("Checking")
-            case .installing:
-                ProgressView()
-                    .controlSize(.small)
-                Text("Adding")
-            }
+    private func readingStatus(_ item: ArkFileLibraryContentItem, _ presentation: ArkFileLockedContentPresentation) -> String {
+        if item.isSampleContent || item.isBundledSampleAsset { return "Free sample · Open offline" }
+        if item.isInstalled { return "Open offline" }
+        if downloadUnavailable(item) { return "Download unavailable" }
+        if let journal = updates.journal, !journal.isTerminal,
+           let release = ArkFileContentReleaseProvider.shared.snapshot.available?.release,
+           journal.request.selections.contains(where: { selection in
+               release.item(selection.itemID).map { ArkFileContentReleaseVerifier.canonicalPath($0.catalog.relativePath) == item.id } == true
+           }) {
+            return updates.canResume ? "Paused · Resume in Downloads" : "Downloading"
         }
-        .font(.caption2)
-        .foregroundStyle(Color.arkTextMuted)
-        .frame(minWidth: 78, alignment: .trailing)
+        switch currentRowDownloadState(for: item) {
+        case .queued: return "Queued"
+        case .waitingToRetry: return "Paused · Resume"
+        case .downloading, .checking, .installing: return "Downloading"
+        case .none: break
+        }
+        if presentation.isCheckingAccess { return presentation.statusTitle }
+        if presentation.accessState == .downloadable {
+            if network.onlineState == .offline { return "Connect to download" }
+            if item.type == .map { return "Review map download" }
+            return "Download · \(Self.byteFormatter.string(fromByteCount: item.sizeBytes))"
+        }
+        return ArkFileTitleAvailability(presentation).title
     }
 
-    private func rowDownloadAccessibilityLabel(
-        for state: ArkFileContentBrowserRowDownloadState,
-        item: ArkFileLibraryContentItem
-    ) -> String {
-        switch state {
-        case .none:
-            "Download \(ArkFileLibraryDiscovery.displayName(for: item))"
-        case .queued:
-            "\(ArkFileLibraryDiscovery.displayName(for: item)) queued for download"
-        case .waitingToRetry:
-            "\(ArkFileLibraryDiscovery.displayName(for: item)) selected and ready to retry"
-        case .downloading:
-            "\(ArkFileLibraryDiscovery.displayName(for: item)) downloading"
-        case .checking:
-            "\(ArkFileLibraryDiscovery.displayName(for: item)) checking installed file"
-        case .installing:
-            "\(ArkFileLibraryDiscovery.displayName(for: item)) adding to this device"
-        }
+    static func rowStatus(for item: ArkFileLibraryContentItem, presentation: ArkFileLockedContentPresentation) -> String {
+        if presentation.isCheckingAccess { return presentation.statusTitle }
+        if item.isBundledSampleAsset || item.isSampleContent { return "Free sample · Ready offline" }
+        if presentation.accessState == .downloadable { return "Included in your library" }
+        return presentation.statusTitle
     }
 
     private func rowBackground(for item: ArkFileLibraryContentItem) -> Color {
         highlightedItemID == item.id
             ? Color.arkPrimary.opacity(0.12)
-            : Color.clear
-    }
-
-    private func itemSubtitle(_ item: ArkFileLibraryContentItem) -> String {
-        var parts = item.isNoLongerDistributedByArkFile
-            ? [ArkFileContentRetirementPolicy.userFacingStatus]
-            : [item.subcategory]
-        if let variantLabel = item.variantLabel, !variantLabel.isEmpty {
-            parts.append(variantLabel)
-        }
-        if item.isSampleContent {
-            parts.append("Sample")
-        }
-        return parts.joined(separator: " · ")
+            : Color.arkAppSurface
     }
 
     private func removalMessage(for item: ArkFileLibraryContentItem?) -> String {
         guard let item else {
             return "This removes the downloaded file from this device."
         }
-        guard item.isNoLongerDistributedByArkFile else {
-            guard hasSavedAccess(for: item.requiredTier) else {
-                return "It stays part of ArkFile. Restore the matching purchase before downloading it again."
-            }
-            return "It stays part of ArkFile and can be downloaded again anytime."
+        let freed = "This frees \(Self.byteFormatter.string(fromByteCount: item.sizeBytes)) on this device."
+        if item.isNoLongerDistributedByArkFile {
+            return "\(freed) \(ArkFileContentRetirementPolicy.retainedDeletionWarning)"
         }
-        return ArkFileContentRetirementPolicy.retainedDeletionWarning
+        if unavailablePaths.contains(item.id) {
+            return "\(freed) This download is currently unavailable. Removing your copy could mean losing access to it."
+        }
+        guard hasSavedAccess(for: item.requiredTier) else {
+            return "\(freed) You’ll need access to the matching library to download this file again."
+        }
+        return "\(freed) Your purchase stays active."
     }
 
     private func showDetails(for item: ArkFileLibraryContentItem) {
@@ -865,7 +1539,7 @@ struct ArkFileContentBrowserView: View {
             NotificationCenter.default.post(name: .arkFileOpenMapRegion, object: nil,
                 userInfo: ["relativePath": item.relativePath, "showDownloads": true])
         } else {
-            detailItem = item
+            path.append(.detail(item))
         }
     }
 
@@ -880,11 +1554,18 @@ struct ArkFileContentBrowserView: View {
 
     private func handleDownloadAction(_ item: ArkFileLibraryContentItem, presentation: ArkFileLockedContentPresentation) {
         guard presentation.canDownloadOnlyThisTitle else { return }
+        if presentPausedOperationIfNeeded() { return }
         if currentRowDownloadState(for: item) == .waitingToRetry {
             liteInstaller.resumeQueuedDownloads()
         } else {
             startIndividualDownload(item, tier: presentation.resolvedTier)
         }
+    }
+
+    private func presentPausedOperationIfNeeded() -> Bool {
+        guard updates.canResume || updates.isBusy else { return false }
+        releaseDownloadTarget = .init(path: nil)
+        return true
     }
 
     private func startIndividualDownload(_ item: ArkFileLibraryContentItem, tier: ArkFileContentTier) {
@@ -901,7 +1582,26 @@ struct ArkFileContentBrowserView: View {
             showDetails(for: item)
             return
         }
-        liteInstaller.includeItemAndDownload(key: item.id, tier: tier)
+        // A signed-only title can disappear while the view is open. Never
+        // submit a missing release path as a legacy pack selection.
+        guard let legacy = try? ArkFileContentCatalog.loadBundled(),
+              legacy.allItems.contains(where: { $0.normalizedRelativePath.lowercased() == item.id }) else {
+            openError = "This edition is no longer available. Open Downloads and check for updates."
+            return
+        }
+        legacyConfirmation = item
+    }
+
+    private func confirmLegacyDownload(_ proposed: ArkFileLibraryContentItem) {
+        guard let item = allTitles.first(where: { $0.id == proposed.id }), item == proposed,
+              !item.isInstalled, !item.isSampleContent, !downloadUnavailable(item),
+              !updates.isBusy, !updates.canResume, !liteInstaller.isBusy else {
+            openError = "This selection changed. Review the title again."
+            return
+        }
+        let access = ArkFileLockedContentPresentation.resolve(item: item, input: lockedResolutionInput)
+        guard access.canDownloadOnlyThisTitle else { showDetails(for: item); return }
+        liteInstaller.includeItemAndDownload(key: item.id, tier: access.resolvedTier)
     }
 
     private func currentRowDownloadState(for item: ArkFileLibraryContentItem) -> ArkFileContentBrowserRowDownloadState {
@@ -918,11 +1618,17 @@ struct ArkFileContentBrowserView: View {
         let presentation = ArkFileLockedContentPresentation.resolve(item: item, input: lockedResolutionInput)
         let rowState = currentRowDownloadState(for: item)
         let isOffline = presentation.accessState == .sample || presentation.accessState == .installed
+        let notice = publicNotice(for: item)
         let actionTitle: String
         let actionIcon: String
         let transferStatus: String?
         let isEnabled: Bool
         switch rowState {
+        case .none where !isOffline && updates.canResume, .waitingToRetry where updates.canResume:
+            actionTitle = "Manage Current Download"
+            actionIcon = "pause.circle"
+            transferStatus = updates.pausedOperationMessage
+            isEnabled = true
         case .queued:
             let canRemoveFromQueue = liteInstaller.isItemQueued(key: item.id)
             actionTitle = canRemoveFromQueue ? "Remove from queue" : "Waiting in current download"
@@ -942,6 +1648,11 @@ struct ArkFileContentBrowserView: View {
             actionIcon = "arrow.down.circle"
             transferStatus = liteInstaller.statusText
             isEnabled = false
+        case .none where !isOffline && network.onlineState == .offline && presentation.accessState == .downloadable:
+            actionTitle = "Connect to download"
+            actionIcon = "wifi.slash"
+            transferStatus = "Your saved titles still open offline."
+            isEnabled = false
         case .none where presentation.isCheckingAccess:
             actionTitle = presentation.statusTitle
             actionIcon = presentation.statusSystemImage
@@ -959,18 +1670,21 @@ struct ArkFileContentBrowserView: View {
         }
         return ArkFileTitleDetailView(
             item: item,
+            title: libraryTitle(for: item),
             presentation: presentation,
             transferStatus: transferStatus,
             actionTitle: actionTitle,
             actionSystemImage: actionIcon,
             isActionEnabled: isEnabled,
             licenseEntry: contentLicenseEntry(for: item),
-            publicNotice: publicNotice(for: item),
+            publicNotice: notice,
             primaryAction: {
                 if isOffline {
                     openFromLibrary(item)
                 } else if rowState == .queued {
                     liteInstaller.removeQueuedItem(key: item.id)
+                } else if presentPausedOperationIfNeeded() {
+                    return
                 } else if rowState == .waitingToRetry {
                     if presentation.accessState == .locked {
                         if let route = presentation.primaryRestoreRoute {
@@ -994,7 +1708,11 @@ struct ArkFileContentBrowserView: View {
                 }
             },
             restoreAction: { beginRestore(tier: presentation.resolvedTier) },
-            removeAction: canRemove(item, presentation: presentation) ? { itemPendingRemoval = item } : nil
+            updateBytes: updateSizes[item.id],
+            reviewUpdate: { releaseDownloadTarget = .init(path: item.relativePath) },
+            repairAction: isOffline && !item.isSampleContent && !item.isBundledSampleAsset &&
+                !item.isNoLongerDistributedByArkFile && ArkFileEditionReviewPolicy.canOfferRepair(path: item.relativePath)
+                ? { releaseDownloadTarget = .init(path: item.relativePath, repair: true) } : nil
         )
     }
 
@@ -1010,100 +1728,103 @@ struct ArkFileContentBrowserView: View {
         }
     }
 
-    private var packComparisonSheet: some View {
-        let items = sections.flatMap(\.items)
-        let metrics = ArkFileHomePackCardMetrics.make(items: items)
-        let ownership = ArkFileCompleteOwnershipMetrics.make(catalog: catalog, libraryItems: items)
-        return NavigationStack {
-            ArkFilePackComparisonView(
-                catalog: catalog,
-                hasEssentialsAccess: hasEssentialsAccess,
-                hasCompleteAccess: liteInstaller.hasSavedCompleteAccess,
-                hasLocalPaidContent: hasLocalPaidContent,
-                hasCurrentEssentialsStoreKitProof: liteInstaller.hasCurrentStoreKitProof(for: .lite),
-                hasCurrentCompleteStoreKitProof: liteInstaller.hasCurrentStoreKitProof(for: .complete),
-                hasResolvedCurrentStoreKitProof: liteInstaller.hasResolvedCurrentStoreKitProof,
-                essentialsInstalledCount: metrics.installedEssentialsTitleCount,
-                completeInstalledCount: ownership.installedTitleSlots,
-                completeInstalledMapCount: ownership.installedMapCount,
-                isBusy: liteInstaller.isBusy,
-                isCheckingApplePurchases: liteInstaller.isCheckingApplePurchases,
-                chooseEssentials: { handleComparisonAction(tier: .lite) },
-                chooseComplete: { currentProof in
-                    handleComparisonAction(tier: .complete, currentEssentialsProof: currentProof)
-                },
-                manageDownloads: {
-                    showPackComparison = false
-                    libraryFilter = .allContent
-                },
-                restorePurchases: {
-                    showPackComparison = false
-                    // A generic Restore Purchases action restores the highest
-                    // owned pack rather than requiring a Complete purchase.
-                    beginRestore(tier: .lite)
-                },
-                focus: comparisonFocus
-            )
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") { showPackComparison = false }
+    private func comparisonDismissed() {
+        guard let (action, tier) = pendingComparisonAction else { return }
+        pendingComparisonAction = nil
+        switch action {
+        case .manageDownloads:
+            if !presentPausedOperationIfNeeded(), detailItem == nil { libraryFilter = .allContent }
+        case .restorePurchases:
+            if tier == .complete && hasEssentialsAccess && !liteInstaller.hasSavedCompleteAccess {
+                beginRestoreForCompletePurchase()
+            } else {
+                beginRestore(tier: tier ?? .lite)
+            }
+        case .purchase(let purchaseTier):
+            if let target = detailItem {
+                guard let current = sections.lazy.flatMap(\.items).first(where: { $0.id == target.id }),
+                      !downloadUnavailable(current),
+                      purchaseTier == .complete || current.requiredTier == .lite else {
+                    openError = "This title changed. Review it again before buying."
+                    return
                 }
             }
-        }
-        .tint(Color.arkInteractiveForeground)
-    }
-
-    private func handleComparisonAction(tier: ArkFileContentTier, currentEssentialsProof: Bool? = nil) {
-        let action = ArkFilePackComparisonActionResolver.resolve(
-            tier: tier,
-            hasEssentialsAccess: hasEssentialsAccess,
-            hasCompleteAccess: liteInstaller.hasSavedCompleteAccess,
-            hasResolvedCurrentStoreKitProof: liteInstaller.hasResolvedCurrentStoreKitProof,
-            hasCurrentEssentialsStoreKitProof: currentEssentialsProof ?? liteInstaller.hasCurrentStoreKitProof(for: .lite),
-            hasCurrentCompleteStoreKitProof: liteInstaller.hasCurrentStoreKitProof(for: .complete)
-        )
-        showPackComparison = false
-        DispatchQueue.main.async {
-            switch action {
-            case .manageDownloads:
-                libraryFilter = .allContent
-            case .restorePurchases:
-                if tier == .complete && hasEssentialsAccess && !liteInstaller.hasSavedCompleteAccess {
-                    beginRestoreForCompletePurchase()
-                } else {
-                    beginRestore(tier: tier)
-                }
-            case .purchase(let purchaseTier):
-                beginPurchaseWithoutDownload(tier: purchaseTier)
-            }
+            beginPurchaseWithoutDownload(tier: purchaseTier)
         }
     }
 
     private func open(_ item: ArkFileLibraryContentItem) {
         guard let localItem = item.localItem else {
-            openError = "ArkFile could not find \(ArkFileLibraryDiscovery.displayName(for: item)) in the local library."
+            openError = "ArkFile could not find \(libraryTitle(for: item)) in the local library."
             return
         }
+        openLocal(localItem, nil)
+    }
+
+    private func openLocal(_ item: ArkFileLocalContentItem, _ bookmark: ArkFileContentBookmark?) {
+        if item.type != .zim {
+            let saved = bookmark ?? readingHistory.availableEntries(in: [item]).first
+            var next = path
+            if case .reader = next.last { next.removeLast() }
+            next.append(.reader(.init(item: item, bookmark: saved)))
+            path = next
+            return
+        }
+        let markID = bookmark.map { saved in
+            bookmarks.bookmark(id: saved.id) != nil ? saved.id : "recent-" + saved.id
+        }
+        libraryScene?.articleOrigin = position(
+            anchor: markID ?? item.relativePath.lowercased(), detailID: detailItem?.id
+        )
         if dismissOnOpen { dismiss() }
         DispatchQueue.main.async {
-            openItem(localItem)
+            if let bookmark { openRecent(item, bookmark) } else { openItem(item) }
         }
+    }
+
+    private func position(anchor: String?, detailID: String? = nil) -> ArkFileLibraryPosition {
+        ArkFileLibraryPosition(filter: libraryFilter, group: selectedGroup, search: searchText,
+            expanded: expandedSectionIDs, allSituations: allSituations, page: page ?? initialPage,
+            showUpdates: path.contains(.updates), detailID: detailID, anchor: anchor)
     }
 
     private func canRemove(
         _ item: ArkFileLibraryContentItem,
         presentation _: ArkFileLockedContentPresentation
     ) -> Bool {
-        Self.canRemove(item, isInstallerBusy: liteInstaller.isBusy)
+        Self.canRemove(item, isInstallerBusy: liteInstaller.isBusy || updates.isBusy || updates.canResume)
     }
 
-    private func removeItem(_ item: ArkFileLibraryContentItem) {
+    private func removeItem(_ selection: RemovalSelection) {
+        guard !updates.isBusy, !updates.canResume, !liteInstaller.isBusy else {
+            removalError = "Wait for the current download to finish before removing this copy."
+            return
+        }
+        refreshStorageReceipts()
+        // Pin the confirmed edition. The signed coordinator rechecks shared
+        // map dependencies and preserves all other downloads offline.
+        if let receipt = selection.receipt {
+            let key = ArkFileContentReleaseVerifier.canonicalPath(receipt.catalog.relativePath)
+            guard storageReceipts[key] == receipt else {
+                removalError = "This copy changed. Review it again before removing it."
+                return
+            }
+            updates.remove(itemID: receipt.itemID)
+            if updates.isBusy { removingReceiptID = receipt.itemID }
+            else { removalError = updates.message ?? "Please try again." }
+            return
+        }
+        guard let item = selection.item, storageReceipts[item.id] == nil,
+              allTitles.contains(item), Self.canRemove(item, isInstallerBusy: false) else {
+            removalError = "This copy changed. Review it again before removing it."
+            return
+        }
         let presentation = ArkFileLockedContentPresentation.resolve(
             item: item,
             input: lockedResolutionInput
         )
         guard let url = item.url else {
-            removalError = "ArkFile could not find the file for \(ArkFileLibraryDiscovery.displayName(for: item))."
+            removalError = "ArkFile could not find the file for \(libraryTitle(for: item))."
             return
         }
         guard liteInstaller.removeInstalledItem(
@@ -1112,13 +1833,12 @@ struct ArkFileContentBrowserView: View {
             tier: presentation.resolvedTier
         ) else {
             removalError = liteInstaller.removalFailureMessage
-                ?? "ArkFile could not remove \(ArkFileLibraryDiscovery.displayName(for: item)) from this device."
+                ?? "ArkFile could not remove \(libraryTitle(for: item)) from this device."
             return
         }
         if let cleanupWarning = liteInstaller.removalFailureMessage {
             removalError = cleanupWarning
         }
-        if detailItem?.id == item.id { detailItem = nil }
         Task {
             await contentLibrary.refresh()
             rebuildSections()
@@ -1135,12 +1855,86 @@ struct ArkFileContentBrowserView: View {
         }
     }
 
+    private func downloadUnavailable(_ item: ArkFileLibraryContentItem) -> Bool {
+        !item.isInstalled && !item.isSampleContent && unavailablePaths.contains(item.id)
+    }
+
+    private func refreshCatalog() {
+        let provider = ArkFileContentReleaseProvider.shared
+        catalog = provider.discoveryCatalog ?? (try? ArkFileContentCatalog.loadBundled())
+        let snapshot = provider.snapshot
+        situations = ArkFileSituationIndex(release: snapshot.available?.release)
+        newTitleIDs = []
+        updateSizes = [:]
+        if let release = snapshot.available?.release {
+            let bundled = try? ArkFileContentCatalog.loadBundled()
+            let base = Set((bundled?.allItems.map {
+                ArkFileContentReleaseVerifier.canonicalPath($0.normalizedRelativePath)
+            }) ?? [])
+            for item in release.items where item.availability == "available" && release.isSupported(item) {
+                let key = ArkFileContentReleaseVerifier.canonicalPath(item.catalog.relativePath)
+                if !base.isEmpty, !base.contains(key), item.catalog.type != "map", snapshot.installed[item.itemID] == nil { newTitleIDs.insert(key) }
+                if let installed = snapshot.installed[item.itemID],
+                   ArkFileEditionReviewPolicy.isUpdate(installed: true, installedID: installed.itemID,
+                      installedRevision: installed.revisionID, offeredID: item.itemID,
+                      offeredRevision: item.revisionID, supported: true, offered: true) {
+                    let savedPath = ArkFileContentReleaseVerifier.canonicalPath(installed.catalog.relativePath)
+                    updateSizes[savedPath] = release.files(for: Set(item.groupIDs)).reduce(0) { $0 + $1.sizeBytes }
+                }
+            }
+            unavailablePaths = Set(release.items.compactMap { item in
+                item.availability != "available" || !release.isSupported(item)
+                    ? ArkFileContentReleaseVerifier.canonicalPath(item.catalog.relativePath) : nil
+            })
+        } else {
+            unavailablePaths = []
+        }
+    }
+
     private func load() async {
-        catalog = ArkFileContentReleaseProvider.shared.discoveryCatalog ?? (try? ArkFileContentCatalog.loadBundled())
+        refreshCatalog()
         contentLicenseIndex = try? ArkFileContentLicenseIndex.loadBundled()
         await contentLibrary.refresh()
         rebuildSections()
+        if isLoadingLibrary, initialPage == nil, initialTargetRelativePath?.isEmpty != false {
+            if let location = libraryScene?.takeReturn() {
+                restorePosition(location)
+            } else if let checkout = libraryScene?.checkout {
+                // SwiftUI can reconstruct the detail pane while Apple is open.
+                // Only retain the intent. Re-resolve the title and current access.
+                if liteInstaller.isBusy || liteInstaller.restoreOutcome != nil
+                    || liteInstaller.entitlementFailureMessage != nil {
+                    restorePosition(checkout.origin)
+                    purchaseTitleID = checkout.titleID
+                    pendingPurchaseTierAfterRestore = checkout.afterRestore
+                    if let current = allTitles.first(where: { $0.id == checkout.titleID }) {
+                        path.append(.detail(current))
+                    }
+                    isAwaitingRestoreOutcome = true
+                } else {
+                    libraryScene?.checkout = nil
+                }
+            }
+        }
+        isLoadingLibrary = false
         await refreshAvailableBytes()
+    }
+
+    private func restorePosition(_ location: ArkFileLibraryPosition) {
+        libraryFilter = location.filter
+        selectedGroup = location.group
+        searchText = location.search
+        focusSearch = location.focusSearch
+        expandedSectionIDs = location.expanded
+        allSituations = location.allSituations
+        var restored: [ArkFileLibraryRoute] = []
+        if let page = location.page { restored.append(.page(page)) }
+        if location.showUpdates { restored.append(.updates) }
+        if let id = location.detailID, let current = allTitles.first(where: { $0.id == id }) {
+            restored.append(.detail(current))
+        }
+        path = restored
+        pendingScrollTargetItemID = location.anchor
     }
 
     private func refreshAvailableBytes() async {
@@ -1182,21 +1976,7 @@ struct ArkFileContentBrowserView: View {
             catalog: catalog,
             resolutionInput: lockedResolutionInput
         )
-        if !didExpandIncludedSamples {
-            didExpandIncludedSamples = true
-            expandedSectionIDs.formUnion(sections.map(\.id))
-        }
         applyInitialTargetIfNeeded()
-    }
-
-    private var visibleSections: [ArkFileContentDisplayLibrarySection] {
-        sections.filter {
-            (selectedGroup == nil || $0.group == selectedGroup) && !visibleItems(in: $0).isEmpty
-        }
-    }
-
-    private func visibleItems(in section: ArkFileContentDisplayLibrarySection) -> [ArkFileLibraryContentItem] {
-        ArkFileLibraryDiscovery.matchingItems(section.items, filter: libraryFilter, query: searchText)
     }
 
     private func applyInitialTargetIfNeeded() {
@@ -1211,11 +1991,13 @@ struct ArkFileContentBrowserView: View {
         hasResolvedInitialTarget = true
         libraryFilter = .allContent
         selectedGroup = nil
-        expandedSectionIDs.insert(target.sectionID)
+        if let match = allTitles.first(where: { $0.id == target.itemID }) {
+            expandedSectionIDs.insert(ArkFileLibraryTopic.topic(for: match).id)
+        }
         highlightedItemID = target.itemID
         pendingScrollTargetItemID = target.itemID
         if let item = sections.flatMap(\.items).first(where: { $0.id == target.itemID }), item.type != .map {
-            detailItem = item
+            path.append(.detail(item))
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
             if highlightedItemID == target.itemID {
@@ -1332,7 +2114,7 @@ struct ArkFileContentBrowserView: View {
         let isManagedURL = item.url.map(ArkFileEssentialsAccessGate.isManagedEssentialsURL) ?? false
         return canRemove(
             isInstalled: item.isInstalled,
-            isSampleContent: item.isSampleContent,
+            isSampleContent: item.isSampleContent || item.isBundledSampleAsset,
             hasManagedURL: isManagedURL,
             isInstallerBusy: isInstallerBusy
         )
@@ -1378,42 +2160,11 @@ struct ArkFileContentBrowserView: View {
         return "The unfinished data for the current title will be removed and the batch will stop.\(queueCopy) Installed titles stay available."
     }
 
-    private var usesManagementPresentation: Bool {
-        hasEssentialsAccess
-            || liteInstaller.hasSavedCompleteAccess
-            || contentLibrary.hasNonSampleContent
-    }
-
-    private var contentManagerTitle: String {
-        Self.contentManagerTitle(
-            hasSavedLiteAccess: hasEssentialsAccess,
-            hasSavedCompleteAccess: liteInstaller.hasSavedCompleteAccess,
-            hasInstalledNonSampleContent: contentLibrary.hasNonSampleContent
-        )
-    }
-
     private var bulkSelectionTier: ArkFileContentTier? {
         Self.bulkSelectionTier(
             hasSavedLiteAccess: hasEssentialsAccess,
             hasSavedCompleteAccess: liteInstaller.hasSavedCompleteAccess
         )
-    }
-
-    private var packStateLine: String {
-        let essentialsState: String
-        if hasEssentialsAccess {
-            essentialsState = "You own Essentials Library"
-        } else {
-            essentialsState = "Requires Essentials Library"
-        }
-
-        let completeState: String
-        if liteInstaller.hasSavedCompleteAccess {
-            completeState = "You own Full Library"
-        } else {
-            completeState = "Requires Full Library"
-        }
-        return "\(essentialsState) · \(completeState)"
     }
 
     private var lockedResolutionInput: ArkFileLockedContentResolutionInput {
@@ -1487,7 +2238,9 @@ struct ArkFileContentBrowserView: View {
     }
 
     private func beginPurchaseWithoutDownload(tier: ArkFileContentTier) {
+        guard !presentPausedOperationIfNeeded() else { return }
         if liteInstaller.purchasePackWithoutDownload(tier: tier) {
+            purchaseTitleID = detailItem?.id
             isAwaitingRestoreOutcome = true
         }
     }
@@ -1506,6 +2259,7 @@ struct ArkFileContentBrowserView: View {
 
     @discardableResult
     private func startRestore(tier: ArkFileContentTier) -> Bool {
+        guard !presentPausedOperationIfNeeded() else { return false }
         let didStart: Bool
         if tier == .complete {
             didStart = liteInstaller.restoreComplete()
@@ -1513,6 +2267,7 @@ struct ArkFileContentBrowserView: View {
             didStart = liteInstaller.restoreOwnedPacks()
         }
         if didStart {
+            purchaseTitleID = detailItem?.id
             isAwaitingRestoreOutcome = true
         }
         return didStart
@@ -1524,8 +2279,23 @@ struct ArkFileContentBrowserView: View {
             requestedTier: outcome.requestedTier,
             pendingPurchaseTier: pendingPurchaseTierAfterRestore
         )
+        let targetID = purchaseTitleID
+        purchaseTitleID = nil
         pendingPurchaseTierAfterRestore = nil
         DispatchQueue.main.async {
+            if let targetID {
+                guard let target = sections.lazy.flatMap(\.items).first(where: { $0.id == targetID }) else {
+                    openError = "This title is no longer in the library. Open Downloads and check for updates."
+                    return
+                }
+                if detailItem?.id != target.id {
+                    var next = path.prefix { if case .detail = $0 { return false }; return true }
+                    next.append(.detail(target))
+                    path = Array(next)
+                }
+                // Returning to a title never opens the bulk picker or starts a transfer.
+                if continuation != .continueCompletePurchase { return }
+            }
             switch continuation {
             case .chooseDownloads(.complete):
                 if detailItem == nil { showCompleteSelectionReview = true }
@@ -1539,9 +2309,14 @@ struct ArkFileContentBrowserView: View {
     }
 
     private var restoreSuccessActionTitle: String {
-        pendingPurchaseTierAfterRestore == .complete
-            ? "Review Upgrade Price"
-            : detailItem == nil ? "Choose Downloads" : "Return to Title"
+        if let outcome = liteInstaller.restoreOutcome,
+           ArkFilePostRestoreContinuation.resolve(
+            restoredTier: outcome.tier, requestedTier: outcome.requestedTier,
+            pendingPurchaseTier: pendingPurchaseTierAfterRestore
+           ) == .continueCompletePurchase {
+            return "Review Upgrade Price"
+        }
+        return purchaseTitleID == nil ? "Choose Downloads" : "Return to Title"
     }
 }
 #endif

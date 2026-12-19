@@ -21,6 +21,7 @@ enum ArkFileContentActivationError: LocalizedError {
     case crossVolumeActivation
     case backupSnapshotFailed(String)
     case incompleteCompatibilityGroup(String)
+    case existingPackTitle
     case missingVerifiedReplacement(String)
     case unreadableReplacement(String)
     case contentCurrentlyInUse(String)
@@ -44,6 +45,8 @@ enum ArkFileContentActivationError: LocalizedError {
             "ArkFile could not preserve the installed copy of \(path) before updating it. The installed copy is unchanged."
         case .incompleteCompatibilityGroup(let group):
             "ArkFile refused an incomplete update for the \(group) content group. Installed content is unchanged."
+        case .existingPackTitle:
+            "A title in this pack already has a file or a saved edition. Review the pack again. Existing files were kept."
         case .missingVerifiedReplacement(let path):
             "ArkFile could not find a verified replacement for \(path). Installed content is unchanged."
         case .unreadableReplacement(let path):
@@ -258,6 +261,7 @@ enum ArkFileContentActivationCoordinator {
         downloadRoot: URL,
         installedTier: ArkFileContentTier,
         trustedManifest: ArkFileTrustedPackageManifest,
+        requireNewPaths: Bool = false,
         zimSemanticValidator: (URL) -> Bool = {
             ZimService.__isSemanticallyReadable(withFileURL: $0)
         },
@@ -281,6 +285,7 @@ enum ArkFileContentActivationCoordinator {
             downloadRoot: downloadRoot,
             installedTier: installedTier,
             trustedManifest: trustedManifest,
+            requireNewPaths: requireNewPaths,
             zimSemanticValidator: zimSemanticValidator,
             nonZimSemanticValidator: nonZimSemanticValidator
         )
@@ -318,6 +323,7 @@ enum ArkFileContentActivationCoordinator {
             downloadRoot: downloadRoot,
             installedTier: installedTier,
             trustedManifest: nil,
+            requireNewPaths: false,
             zimSemanticValidator: zimSemanticValidator,
             nonZimSemanticValidator: nonZimSemanticValidator
         )
@@ -330,6 +336,7 @@ enum ArkFileContentActivationCoordinator {
         downloadRoot: URL,
         installedTier: ArkFileContentTier,
         trustedManifest: ArkFileTrustedPackageManifest?,
+        requireNewPaths: Bool,
         zimSemanticValidator: (URL) -> Bool,
         nonZimSemanticValidator: (
             URL,
@@ -370,7 +377,7 @@ enum ArkFileContentActivationCoordinator {
         guard !isRecoveryFrozen(at: activeRoot) else {
             throw ArkFileContentActivationError.pendingForeignTransaction
         }
-        if isAlreadyCommitted(
+        if !requireNewPaths, isAlreadyCommitted(
             groupID: groupID,
             candidates: candidates,
             activeRoot: activeRoot,
@@ -420,6 +427,11 @@ enum ArkFileContentActivationCoordinator {
             )
             let committedOldEntry = oldByPath[relativePath.lowercased()]
             let destinationExists = pathExists(destination)
+            // Recheck under the writer reservation. A pack cannot replace
+            // even an identical file added while its transfer was running.
+            if requireNewPaths && (committedOldEntry != nil || destinationExists) {
+                throw ArkFileContentActivationError.existingPackTitle
+            }
             let destinationMatchesCandidate = destinationExists
                 ? try cryptographicallyMatches(destination, entry: candidate.manifestEntry)
                 : false

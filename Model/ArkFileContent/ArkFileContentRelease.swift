@@ -133,6 +133,34 @@ struct ArkFileContentRelease: Codable, Sendable {
     }
 }
 
+extension ArkFileVerifiedContentRelease {
+    /// Standalone documents without a legacy pack entry use the signed
+    /// per-title review. Never add their keys to a legacy selection or queue.
+    func individualDownloadItems(
+        for tier: ArkFileContentTier,
+        bundledCatalog: ArkFileContentCatalog,
+        migrations: [ArkFileContentReleaseProvider.Migration.Entry]
+    ) -> [ArkFileContentRelease.Item] {
+        guard tier.isIOSInstallable, !migrations.isEmpty else { return [] }
+        let migratedIDs = Set(migrations.map(\.itemID))
+        let legacyPaths = Set(
+            (bundledCatalog.allItems.map(\.normalizedRelativePath) + migrations.map(\.legacyRelativePath))
+                .map(ArkFileContentReleaseVerifier.canonicalPath)
+        )
+        return release.items.filter { item in
+            guard item.availability == "available",
+                  tier == .complete || item.minimumTier == "lite",
+                  !migratedIDs.contains(item.itemID),
+                  !legacyPaths.contains(ArkFileContentReleaseVerifier.canonicalPath(item.catalog.relativePath)),
+                  item.catalog.variantGroup == nil,
+                  item.groupIDs == [item.primaryGroupID],
+                  release.group(item.primaryGroupID)?.kind == "document",
+                  release.isSupported(item) else { return false }
+            return true
+        }.sorted { $0.catalog.name.localizedStandardCompare($1.catalog.name) == .orderedAscending }
+    }
+}
+
 struct ArkFileContentPublication: Codable, Sendable {
     struct Release: Codable, Equatable, Sendable {
         let releaseID: String
@@ -169,6 +197,7 @@ struct ArkFileContentReleaseRequest: Codable, Equatable, Sendable {
     let tier: ArkFileContentTier
     let selections: [ArkFileContentRevisionSelection]
     let confirmedAt: Date
+    var isAdditivePack: Bool? = nil
 }
 
 enum ArkFileContentReleaseError: LocalizedError {

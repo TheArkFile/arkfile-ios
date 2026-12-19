@@ -362,7 +362,6 @@ struct ArkFileLockedContentPresentation: Equatable, Sendable {
                 + "while this check is in progress."
         }
         let libraryName = ArkFileContentPackDisplayName.libraryName(for: tier)
-        let essentialsName = ArkFileContentPackDisplayName.libraryName(for: .lite)
         if input.isAccessRevoked(for: tier) {
             if input.hasAuthoritativeNoPurchase {
                 return "No purchase was found for this Apple Account. Compare the one-time library prices to get \(title), or restore with the Apple Account that bought it. Content already installed on this device remains readable."
@@ -374,10 +373,10 @@ struct ArkFileLockedContentPresentation: Equatable, Sendable {
         }
         if tier == .complete {
             if input.hasSavedLiteAccess {
-                return "\(title) is included with \(libraryName). Your \(essentialsName) stays as it is; \(libraryName) adds \(ArkFileLibraryBenefits.fullLibraryAdditions). See what it adds and your upgrade price before deciding."
+                return "Upgrade once to unlock this title. Your Essentials downloads stay on this device."
             }
-            return "\(title) is included with \(libraryName). \(libraryName) includes everything in \(essentialsName) plus \(ArkFileLibraryBenefits.fullLibraryAdditions). See the one-time price, then choose what to download after purchase."
+            return "Only Full Library includes this title. Pay once, then choose what to download."
         }
-        return "\(title) is included with \(libraryName), alongside titles such as Simple Wikipedia and the USDA home canning guide. See the one-time price, then choose the titles you want on this device. \(ArkFileContentPackDisplayName.libraryName(for: .complete)) also includes this title."
+        return "This title is included with Essentials Library and Full Library. Pay once, then choose what to download."
     }
 }

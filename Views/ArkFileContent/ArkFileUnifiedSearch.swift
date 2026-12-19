@@ -32,6 +32,8 @@ enum ArkFileUnifiedSearchProvider {
         let id: String
         let title: String
         let systemImage: String
+        let start: ArkToolSection?
+        var routeID: String { start?.rawValue ?? id }
     }
 
     struct Matches {
@@ -46,62 +48,59 @@ enum ArkFileUnifiedSearchProvider {
 
     private static let bundledCatalog = try? ArkFileContentCatalog.loadBundled()
 
-    private static let toolCatalog: [(id: String, title: String, systemImage: String, keywords: [String])] = [
-        (
-            id: "water",
-            title: "Water & Bleach Calculator",
-            systemImage: "drop",
-            keywords: ["water", "bleach", "disinfect", "purify", "purification", "gallon", "rain", "rainwater", "drink"]
-        ),
-        (
-            id: "plan",
-            title: "Household Supply Calculator",
-            systemImage: "list.clipboard",
-            keywords: ["food", "calorie", "supply", "supplies", "household", "freezer", "fridge", "refrigerator", "outage", "storage"]
-        ),
-        (
-            id: "power",
-            title: "Power & Generator Calculator",
-            systemImage: "bolt.batteryblock",
-            keywords: ["power", "battery", "batteries", "generator", "fuel", "watt", "charge", "electricity", "solar"]
-        ),
-        (
-            id: "evacuation",
-            title: "Evacuation Range Calculator",
-            systemImage: "figure.walk",
-            keywords: ["evacuation", "evacuate", "vehicle", "gas", "mpg", "walk", "walking", "range", "travel", "drive"]
-        ),
-        (
-            id: "lists",
-            title: "Preparedness Checklists",
-            systemImage: "checklist",
-            keywords: ["checklist", "kit", "go-bag", "gobag", "72 hour", "supplies", "evacuation kit"]
-        )
-    ]
-
-    static func matches(for query: String) -> Matches {
+    static func matches(
+        for query: String,
+        catalog: ArkFileContentCatalog? = ArkFileContentReleaseProvider.shared.discoveryCatalog
+    ) -> Matches {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard trimmed.count >= 2 else {
             return Matches(guideSections: [], tools: [], libraryItems: [])
         }
-        let guideSections = ArkFileSurvivalGuideSearch.matches(for: trimmed)
-        let tools = toolCatalog
-            .filter { tool in
-                tool.keywords.contains { keyword in
-                    keyword.hasPrefix(trimmed) || trimmed.contains(keyword)
-                }
-            }
-            .map { ToolMatch(id: $0.id, title: $0.title, systemImage: $0.systemImage) }
+        let shortcuts = suggestions(for: trimmed)
         let library = ArkFileLocalContentLibrary.shared
         let categories = ArkFileContentDisplayLibrarySection.completeCatalogBackedCategories(
             installedCategories: library.categories,
             fallbackCategories: library.libraryCategories,
-            catalog: bundledCatalog
+            catalog: catalog ?? bundledCatalog
         )
-        let libraryItems = ArkFileLibraryDiscovery.matchingItems(
-            categories.flatMap(\.items), query: trimmed
-        )
-        return Matches(guideSections: guideSections, tools: tools, libraryItems: libraryItems)
+        let index = ArkFileSituationIndex(release: ArkFileContentReleaseProvider.shared.snapshot.available?.release)
+        let items = categories.flatMap(\.items)
+        let related = shortcuts.packs.flatMap { index.items(for: $0, in: items) }
+        let direct = ArkFileLibraryDiscovery.matchingItems(items, query: trimmed)
+        var seen = Set<String>()
+        let results = (related + direct).filter { seen.insert($0.id).inserted }
+        return Matches(guideSections: shortcuts.guideSections, tools: shortcuts.tools, libraryItems: results)
+    }
+
+    /// No catalog scan or StoreKit request while typing in the Library.
+    static func suggestions(for query: String) -> (
+        guideSections: [ArkFileGuideSearchMatch], packs: [ArkFileStarterPack], tools: [ToolMatch]
+    ) {
+        let term = ArkFileSituationIndex.words(query)
+        guard term.count >= 2 else { return ([], [], []) }
+        let packs = ArkFileSituationIndex.matches(term)
+        let matches = ArkFieldSearch.matches(term, including: guideLinks(for: packs))
+        let tools = ArkFieldTool.suggestions(term, firstGuide: matches.first)
+            .map { tool in
+                let start = ArkToolSection.target(tool, from: matches.first?.routeID, query: term)
+                return ToolMatch(id: tool.id, title: start?.title ?? tool.label.title,
+                                 systemImage: tool.label.symbol, start: start)
+            }
+        return (Array(matches.prefix(3)), packs, tools)
+    }
+
+    static func guideLinks(for packs: [ArkFileStarterPack]) -> [ArkFileGuideSearchMatch] {
+        var seen = Set<String>()
+        return packs.flatMap { ArkFileStarterPackReader.guideIDs(for: $0) }.compactMap { id in
+            guard seen.insert(id).inserted else { return nil }
+            for section in ArkFileSurvivalGuideContent.sections {
+                if let title = section.blocks.first(where: { $0.id == id })?.title {
+                    return ArkFileGuideSearchMatch(id: section.id, blockID: id,
+                        title: title, systemImage: section.systemImage)
+                }
+            }
+            return nil
+        }
     }
 }
 
@@ -117,12 +116,14 @@ struct ArkFileSearchResultsSection: View {
         VStack(alignment: .leading, spacing: 8) {
             if !matches.guideSections.isEmpty {
                 sectionLabel("Survival Guide")
-                ForEach(matches.guideSections) { match in
-                    row(systemImage: match.systemImage, title: match.title, subtitle: "Survival Guide section") {
+                ForEach(matches.guideSections, id: \.routeID) { match in
+                    row(systemImage: match.systemImage, title: match.title, subtitle: "Survival Guide") {
+                        var target = ["sectionID": match.id]
+                        target["blockID"] = match.blockID
                         NotificationCenter.default.post(
                             name: .arkFileOpenGuideSection,
                             object: nil,
-                            userInfo: ["sectionID": match.id]
+                            userInfo: target
                         )
                     }
                 }
@@ -130,11 +131,11 @@ struct ArkFileSearchResultsSection: View {
             if !matches.tools.isEmpty {
                 sectionLabel("Preparedness Tools")
                 ForEach(matches.tools) { tool in
-                    row(systemImage: tool.systemImage, title: tool.title, subtitle: "Offline calculator") {
+                    row(systemImage: tool.systemImage, title: tool.title, subtitle: "Offline tool") {
                         NotificationCenter.default.post(
                             name: .arkFileOpenToolkitView,
                             object: nil,
-                            userInfo: ["view": tool.id]
+                            userInfo: ["view": tool.routeID]
                         )
                     }
                 }

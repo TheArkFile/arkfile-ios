@@ -38,6 +38,7 @@ struct SplitViewForiPad: View { // swiftlint:disable:this type_body_length
     @State private var mapRegionID: String?
     @State private var mapShowsDownloads = false
     @State private var contentDownloadGroup: ArkFileContentDisplayGroup?
+    @State private var libraryPath: [ArkFileLibraryRoute] = []
 
     private var usesSeparateCompactPresentation: Bool {
         ArkFileAdaptivePresentationPolicy
@@ -82,18 +83,21 @@ struct SplitViewForiPad: View { // swiftlint:disable:this type_body_length
         }
         .onChange(of: adaptiveNavigation.route) { _, _ in
             activeReaderDestination = nil
+            if !libraryPath.isEmpty { libraryPath = [] }
             showSelectedDetail()
         }
         .onChange(
             of: adaptiveNavigation.readerActivationRevision
         ) { _, _ in
             activeReaderDestination = nil
+            if !libraryPath.isEmpty { libraryPath = [] }
             showSelectedDetail()
         }
         .onChange(
             of: adaptiveNavigation.routeSelectionRevision
         ) { _, _ in
             activeReaderDestination = nil
+            if !libraryPath.isEmpty { libraryPath = [] }
             showSelectedDetail()
         }
         .onChange(of: horizontalSizeClass) { _, _ in
@@ -248,6 +252,7 @@ struct SplitViewForiPad: View { // swiftlint:disable:this type_body_length
                 if FeatureFlags.savedWeather {
                     sidebarRow(.savedWeather)
                 }
+                sidebarRow(.survivalGuide)
                 sidebarRow(.preparedness)
                 sidebarRow(.localSharing)
             }
@@ -296,7 +301,7 @@ struct SplitViewForiPad: View { // swiftlint:disable:this type_body_length
     }
 
     private var detailStack: some View {
-        NavigationStack {
+        NavigationStack(path: $libraryPath) {
             detail
                 .navigationDestination(item: $activeReaderDestination) { destination in
                     staticContentViewer(destination)
@@ -393,11 +398,13 @@ struct SplitViewForiPad: View { // swiftlint:disable:this type_body_length
             )
             .environment(\.arkFileOnboardingRequest, $adaptiveNavigation.homeOnboardingRequest)
         case .library:
-            ArkFileLibraryDashboard(
-                load: nil,
-                navigateScene: navigateScene,
-                openSceneContent: openContentItem
+            ArkFileContentBrowserView(
+                path: $libraryPath,
+                openItem: openContentItem,
+                openRecent: { item, entry in openContentItem(item, bookmark: entry) },
+                dismissOnOpen: false
             )
+            .accessibilityIdentifier("arkfile_library_root")
         case .importedFile(let fileID):
             ArkFileImportedZIMDetail(
                 fileID: fileID,
@@ -406,17 +413,21 @@ struct SplitViewForiPad: View { // swiftlint:disable:this type_body_length
                 .id(fileID)
         case .downloads(let relativePath):
             ArkFileContentBrowserView(
+                path: $libraryPath,
                 openItem: openContentItem,
+                openRecent: { item, entry in openContentItem(item, bookmark: entry) },
                 initialTargetRelativePath: relativePath,
-                initialGroup: contentDownloadGroup
+                initialGroup: contentDownloadGroup,
+                initialPage: (relativePath ?? "").isEmpty && contentDownloadGroup == nil ? .downloads : nil,
+                dismissOnOpen: false
             )
             .id((relativePath ?? "all") + (contentDownloadGroup?.id ?? ""))
         case .saved:
-            ArkFileLibraryDashboard(
-                load: nil,
-                initialSection: .saved,
-                navigateScene: navigateScene,
-                openSceneContent: openContentItem
+            ArkFileContentBrowserView(
+                path: $libraryPath,
+                openItem: openContentItem,
+                openRecent: { item, entry in openContentItem(item, bookmark: entry) },
+                initialPage: .saved, dismissOnOpen: false
             )
         case .map:
             ArkFileOfflineMapView(
@@ -434,6 +445,12 @@ struct SplitViewForiPad: View { // swiftlint:disable:this type_body_length
         case .preparedness(let route):
             preparednessDetail(route)
                 .id(route)
+                .environment(\.arkFieldUsesLibraryPath, true)
+                .navigationDestination(for: ArkFileLibraryRoute.self) { target in
+                    if case .field(let page) = target {
+                        page.environment(\.arkFieldUsesLibraryPath, true)
+                    }
+                }
         case .localSharing:
             HotspotZimFilesSelection()
                 .navigationTitle("Local Sharing")
@@ -452,15 +469,7 @@ struct SplitViewForiPad: View { // swiftlint:disable:this type_body_length
     ) -> some View {
         switch route {
         case .toolkit(let selectedView):
-            ArkFilePreparednessToolkitView()
-                .task(id: selectedView) {
-                    if let selectedView {
-                        UserDefaults.standard.set(
-                            selectedView,
-                            forKey: "arkfile.toolkit.selected-view.v1"
-                        )
-                    }
-                }
+            ArkFilePreparednessToolkitView(selectedViewID: selectedView)
         case .survivalGuide(let sectionID, let blockID):
             ArkFileSurvivalGuideView(
                 initialSectionID: sectionID,
@@ -521,6 +530,22 @@ struct SplitViewForiPad: View { // swiftlint:disable:this type_body_length
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     ArkFileHomeLogoButton(action: showHome)
+                }
+                if adaptiveNavigation.libraryScene.articleOrigin != nil {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            adaptiveNavigation.libraryScene.requestReturn()
+                            adaptiveNavigation.select(.library)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "chevron.backward")
+                                Text("Library")
+                            }
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                            .accessibilityLabel("Back to Library")
+                            .accessibilityIdentifier("arkfile_article_back_library")
+                    }
                 }
             }
         } else {
@@ -652,6 +677,14 @@ struct SplitViewForiPad: View { // swiftlint:disable:this type_body_length
     private func selectDestination(
         _ destination: ArkFileAdaptiveDestination
     ) {
+        // A sidebar tap replaces all pushed destinations, including a
+        // re-selection of Library. Rotation never goes through this path.
+        libraryPath = []
+        if destination != .reader {
+            // Starting another task ends the article's Back route. A pending
+            // Apple purchase still belongs to this window.
+            adaptiveNavigation.libraryScene.articleOrigin = nil
+        }
         switch destination {
         case .home:
             showHome()
@@ -668,6 +701,10 @@ struct SplitViewForiPad: View { // swiftlint:disable:this type_body_length
             adaptiveNavigation.select(.map)
         case .savedWeather:
             adaptiveNavigation.select(.savedWeather)
+        case .survivalGuide:
+            adaptiveNavigation.select(
+                .preparedness(.survivalGuide(sectionID: nil, blockID: nil))
+            )
         case .preparedness:
             adaptiveNavigation.select(
                 .preparedness(.toolkit(selectedView: nil))
@@ -686,6 +723,7 @@ struct SplitViewForiPad: View { // swiftlint:disable:this type_body_length
     }
 
     private func showHome() {
+        adaptiveNavigation.libraryScene.reset()
         if ArkFileAdaptiveHomeTransitionPolicy.clearsCurrentReader(
             usesSingleReader:
                 NavigationViewModel.usesArkFileSingleReaderRouting

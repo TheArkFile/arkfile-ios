@@ -18,6 +18,33 @@ import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Applies to the specific editions, including samples after a pack install.
+/// Keep the notice independent of entitlements, retirement and document bytes.
+enum ArkFileSafetyReference {
+    static func notice(for relativePath: String) -> String? {
+        let path = relativePath.lowercased()
+        switch path {
+        case "medical/reference/emergency childbirth by us office of civil defense.zip":
+            return "Historical guide (1970). Birth and newborn care instructions may be outdated. For an emergency, call your local emergency number and follow the dispatcher."
+        case "food-preparation/water/rainwater harvesting for army installations  (2010).pdf":
+            return "This 2010 engineering guide may be outdated. Collected rainwater can contain germs and chemicals. See Water in the Survival Guide."
+        case "general/survival/fm 4-25.11  first aid (2002).pdf",
+             "general/survival/in time of emergency by united states. office of civil defense.zip",
+             "general/survival/fm 21-76-1 survival evasion and recovery (1999).pdf",
+             "general/survival/navy marine corps sere handbook (1999).pdf",
+             "general/survival/usmc combat water survival (2003).pdf",
+             "general/survival/usmc summer survival course (2002).pdf",
+             "general/survival/usmc winter survival course (2002).pdf",
+             "food-preparation/water/epa - giardia - fact sheet (2002).pdf",
+             "food-preparation/water/epa - emergency disinfection of drinking water (2017).pdf",
+             "medical/reference/atp 4-02.83 - treatment of nuclear and radiological casualties (2014).pdf":
+            return "Some safety advice in this edition may be outdated. Follow current local instructions and see the Survival Guide for emergency steps."
+        default:
+            return nil
+        }
+    }
+}
+
 enum ArkFileReaderChromeLayoutPolicy {
     static let minimumControlDimension: CGFloat = 44
 
@@ -48,6 +75,8 @@ struct ArkFileContentViewer: View {
     var initialBookmark: ArkFileContentBookmark?
     var openContentItem: (ArkFileLocalContentItem, ArkFileContentBookmark?) -> Void = { _, _ in }
     var toggleSidebar: (() -> Void)? = nil
+    private let returnsToPack: Bool
+    private let returnsToLibrary: Bool
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -61,7 +90,8 @@ struct ArkFileContentViewer: View {
     @StateObject private var contentLibrary = ArkFileLocalContentLibrary.shared
 
     @State private var isAccessBlocked = false
-    @State private var blockedTier: ArkFileContentTier = .lite
+    @State private var isSafetyNoteExpanded = true
+    @State private var showRepair = false
     @State private var isShowingBookmarks = false
     @State private var isShowingBookmarkEditor = false
     @State private var reopensBookmarksAfterEditor = false
@@ -87,12 +117,16 @@ struct ArkFileContentViewer: View {
         item: ArkFileLocalContentItem,
         initialBookmark: ArkFileContentBookmark? = nil,
         openContentItem: @escaping (ArkFileLocalContentItem, ArkFileContentBookmark?) -> Void = { _, _ in },
-        toggleSidebar: (() -> Void)? = nil
+        toggleSidebar: (() -> Void)? = nil,
+        returnsToPack: Bool = false,
+        returnsToLibrary: Bool = false
     ) {
         self.item = item
         self.initialBookmark = initialBookmark
         self.openContentItem = openContentItem
         self.toggleSidebar = toggleSidebar
+        self.returnsToPack = returnsToPack
+        self.returnsToLibrary = returnsToLibrary
         // PDF/WebKit must receive the saved target on their first render,
         // before either reader can publish its initial page as new progress.
         _activeBookmark = State(initialValue: initialBookmark)
@@ -104,6 +138,17 @@ struct ArkFileContentViewer: View {
             Divider()
             if item.isNoLongerDistributedByArkFile {
                 noLongerDistributedNotice
+                Divider()
+            }
+            if isSafetyNoteExpanded, let safetyNote {
+                Text(safetyNote)
+                    .font(.footnote)
+                    .foregroundStyle(Color.arkTextPrimary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Color.arkAppBackground)
+                    .accessibilityIdentifier("arkfile_safety_edition_notice")
                 Divider()
             }
             if let bookmark = activeBookmark, bookmark.relativePath != item.relativePath {
@@ -122,6 +167,16 @@ struct ArkFileContentViewer: View {
         .focusedSceneValue(\.historyNavigationActions, focusedHistoryNavigationActions)
         .focusedSceneValue(\.canGoBack, canGoBack)
         .focusedSceneValue(\.canGoForward, canGoForward)
+        .sheet(isPresented: $showRepair, onDismiss: refreshAccessBlock) {
+            NavigationStack {
+                ArkFileContentUpdatesView(initialTargetRelativePath: item.relativePath, repairRequested: true)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { showRepair = false }
+                        }
+                    }
+            }
+        }
         .sheet(isPresented: $isShowingBookmarks) {
             ArkFileBookmarkPanel(
                 currentItem: item,
@@ -234,7 +289,6 @@ struct ArkFileContentViewer: View {
     }
 
     private func refreshAccessBlock() {
-        blockedTier = ArkFileEssentialsAccessGate.requiredTierForManagedURL(item.url) ?? .lite
         isAccessBlocked = ArkFileEssentialsAccessGate.resolvedURLForReading(item.url) == nil
     }
 
@@ -242,11 +296,19 @@ struct ArkFileContentViewer: View {
     private var content: some View {
         Group {
             if isAccessBlocked {
-                ContentUnavailableView(
-                    "\(ArkFileContentPackDisplayName.libraryName(for: blockedTier)) Content Needs Repair",
-                    systemImage: "wrench.and.screwdriver",
-                    description: Text("This downloaded file is missing, incomplete, or could not be verified locally. Keep the rest of your offline library in place and use Manage Downloads to repair this item when a network is available.")
-                )
+                ContentUnavailableView {
+                    Label("Couldn’t open \(item.displayName)", systemImage: "wrench.and.screwdriver")
+                } description: {
+                    Text("The file is missing, incomplete or couldn’t be verified on this device. Your other downloads are unchanged.")
+                } actions: {
+                    if !item.isBundledSampleAsset, !item.isSampleContent,
+                       ArkFileEditionReviewPolicy.canOfferRepair(path: item.relativePath) {
+                        Button("Repair this download") { showRepair = true }
+                            .buttonStyle(.bordered)
+                    } else {
+                        Text("Check for updates in Library → Downloads.")
+                    }
+                }
             } else {
                 switch item.type {
             case .pdf:
@@ -314,7 +376,7 @@ struct ArkFileContentViewer: View {
                 VStack(spacing: 4) {
                     HStack(spacing: 4) {
                         readerLeadingControls
-                        readerTitle(lineLimit: 2)
+                        readerTitle(lineLimit: 3)
                     }
                     readerUtilityControls
                         .frame(maxWidth: .infinity, alignment: .trailing)
@@ -322,7 +384,7 @@ struct ArkFileContentViewer: View {
             } else {
                 HStack(spacing: 4) {
                     readerLeadingControls
-                    readerTitle(lineLimit: 1)
+                    readerTitle(lineLimit: 2)
                     Spacer(minLength: 8)
                     readerUtilityControls
                 }
@@ -330,8 +392,8 @@ struct ArkFileContentViewer: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(Color.arkSurface)
-        .tint(Color.arkTeal)
+        .background(Color.arkAppSurface)
+        .tint(Color.arkInteractiveForeground)
     }
 
     private var usesStackedReaderHeader: Bool {
@@ -364,62 +426,99 @@ struct ArkFileContentViewer: View {
                 )
             }
             Button {
-                ArkFileReaderOpenIntentCoordinator.shared.invalidateForCurrentReader()
+                if !returnsToPack && !returnsToLibrary {
+                    ArkFileReaderOpenIntentCoordinator.shared.invalidateForCurrentReader()
+                }
                 recordReadingHistory(force: true)
                 // Navigation is the user's current intent and must not wait on
                 // an asynchronous WebKit position snapshot. Otherwise a late
                 // Home notification can override a newer sidebar selection.
-                NotificationCenter.default.post(name: .arkFileGoHome, object: nil)
+                if !returnsToPack && !returnsToLibrary {
+                    NotificationCenter.default.post(name: .arkFileGoHome, object: nil)
+                }
                 dismiss()
             } label: {
-                Image(Brand.loadingLogoImage)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 34, height: 34)
-                    .clipShape(Circle())
-                    .overlay {
-                        Circle()
-                            .stroke(Color.arkGold.opacity(0.8), lineWidth: 1)
-                    }
-                    .frame(
-                        width:
-                            ArkFileReaderChromeLayoutPolicy
-                                .minimumControlDimension,
-                        height:
-                            ArkFileReaderChromeLayoutPolicy
-                                .minimumControlDimension
-                    )
+                Label(returnsToPack ? "Pack" : returnsToLibrary ? "Back" : "Home", systemImage: "chevron.backward")
+                    .labelStyle(.titleAndIcon)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.arkInteractiveForeground)
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    .fixedSize(horizontal: true, vertical: true)
+                    .padding(.horizontal, 6)
+                    .frame(minHeight: ArkFileReaderChromeLayoutPolicy.minimumControlDimension)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .hoverEffect(.highlight)
-            .accessibilityLabel("ArkFile Home")
+            .accessibilityLabel(returnsToPack ? "Back to pack" : returnsToLibrary ? "Back to Library" : "ArkFile Home")
+            if returnsToLibrary {
+                Button {
+                    ArkFileReaderOpenIntentCoordinator.shared.invalidateForCurrentReader()
+                    recordReadingHistory(force: true)
+                    NotificationCenter.default.post(name: .arkFileGoHome, object: nil)
+                    dismiss()
+                } label: {
+                    Image(systemName: "house").frame(width: 48, height: 48)
+                }
+                .accessibilityLabel("ArkFile Home")
+            }
         }
     }
 
     private func readerTitle(lineLimit: Int) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(item.name)
+            Text(item.displayName)
                 .font(.subheadline)
                 .fontWeight(.semibold)
-                .foregroundStyle(Color.arkInk)
+                .foregroundStyle(Color.arkTextPrimary)
                 .lineLimit(lineLimit)
             Text(item.type.displayLabel)
                 .font(.caption2)
                 .fontWeight(.bold)
-                .foregroundStyle(Color.arkTaupe)
+                .foregroundStyle(Color.arkTextMuted)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
     }
 
+    private var safetyNote: String? {
+        ArkFileSafetyReference.notice(for: item.relativePath)
+    }
+
+    private var safetyNoteToggle: some View {
+        Button {
+            isSafetyNoteExpanded.toggle()
+        } label: {
+            HStack(spacing: 6) {
+                Text("Safety note")
+                Image(systemName: isSafetyNoteExpanded ? "chevron.up" : "chevron.down")
+                    .imageScale(.small)
+            }
+            .font(.subheadline.weight(.semibold))
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .foregroundStyle(Color.arkInteractiveForeground)
+            .padding(.horizontal, 6)
+            .frame(minHeight: ArkFileReaderChromeLayoutPolicy.minimumControlDimension)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+        .accessibilityLabel("Safety note")
+        .accessibilityValue(isSafetyNoteExpanded ? "Expanded" : "Collapsed")
+        .accessibilityIdentifier("arkfile_safety_edition_toggle")
+    }
+
     private var readerUtilityControls: some View {
         HStack(spacing: 4) {
+            if safetyNote != nil {
+                safetyNoteToggle
+                if usesStackedReaderHeader { Spacer(minLength: 0) }
+            }
             Button {
                 favorites.toggle(item)
             } label: {
                 Image(systemName: favorites.isFavorite(item) ? "star.fill" : "star")
-                    .foregroundStyle(favorites.isFavorite(item) ? Color.arkGold : Color.arkTeal)
+                    .foregroundStyle(favorites.isFavorite(item) ? Color.arkGold : Color.arkInteractiveForeground)
                     .frame(
                         width:
                             ArkFileReaderChromeLayoutPolicy
@@ -497,7 +596,7 @@ struct ArkFileContentViewer: View {
                 .foregroundStyle(Color.arkGold)
             Text(ArkFileContentRetirementPolicy.retainedDeletionWarning)
                 .font(.caption)
-                .foregroundStyle(Color.arkInk)
+                .foregroundStyle(Color.arkTextPrimary)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 14)
@@ -567,8 +666,8 @@ struct ArkFileContentViewer: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 8)
-        .background(Color.arkSurface)
-        .tint(Color.arkTeal)
+        .background(Color.arkAppSurface)
+        .tint(Color.arkInteractiveForeground)
     }
 
     private var htmlBookUtilityBar: some View {
@@ -587,8 +686,8 @@ struct ArkFileContentViewer: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 8)
-        .background(Color.arkSurface)
-        .tint(Color.arkTeal)
+        .background(Color.arkAppSurface)
+        .tint(Color.arkInteractiveForeground)
     }
 
     private func contentControlButton(_ systemImage: String, _ label: String, action: @escaping () -> Void) -> some View {
@@ -863,12 +962,14 @@ struct ArkFileContentViewer: View {
 
     private func openBookmark(_ bookmark: ArkFileContentBookmark) {
         guard let targetItem = ArkFileSavedContentIdentity.item(for: bookmark, in: contentLibrary.allItems) else {
-            savedOpenError = "\(bookmark.fileName) is not currently downloaded. Its Saved entry is kept; use Content Updates to download it again."
+            savedOpenError = "\(bookmark.fileName) is not currently downloaded. Your saved place is kept. Find the title in Library to download it again."
             return
         }
         isShowingBookmarks = false
         if targetItem.id == item.id {
             applyBookmark(bookmark)
+        } else if returnsToPack && targetItem.type == .zim {
+            savedOpenError = "Open this article from Saved in Library."
         } else {
             openContentItem(targetItem, bookmark)
         }
@@ -986,15 +1087,24 @@ struct ArkFileBookmarkPanel: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                favoriteSection
-                controls
-                List {
+            List {
+                Section {
+                    favoriteSection
+                        .listRowInsets(EdgeInsets())
+                    controls
+                        .listRowInsets(EdgeInsets())
+                }
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.arkAppSurface)
+
+                Section {
                     if filteredBookmarks.isEmpty {
                         ContentUnavailableView(
-                            "No bookmarks yet",
+                            bookmarks.bookmarks.isEmpty ? "No bookmarks yet" : "No matching bookmarks",
                             systemImage: "bookmark",
-                            description: Text("Open content and add bookmarks with tags or notes.")
+                            description: Text(bookmarks.bookmarks.isEmpty
+                                ? "Tap Add Bookmark to save your place."
+                                : "Try a different search or tag.")
                         )
                         .listRowBackground(Color.clear)
                     } else {
@@ -1006,6 +1116,7 @@ struct ArkFileBookmarkPanel: View {
                                 ArkFileBookmarkRow(bookmark: bookmark)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityIdentifier("arkfile_reader_bookmark_\(bookmark.id)")
                             .swipeActions {
                                 Button(role: .destructive) {
                                     deleteBookmark(bookmark)
@@ -1016,9 +1127,11 @@ struct ArkFileBookmarkPanel: View {
                         }
                     }
                 }
-                .listStyle(.plain)
+                .listRowBackground(Color.arkAppSurface)
             }
-            .background(Color.arkSand.ignoresSafeArea())
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(Color.arkAppBackground.ignoresSafeArea())
             .navigationTitle("Bookmarks")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1028,16 +1141,28 @@ struct ArkFileBookmarkPanel: View {
                     }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
-                        dismiss()
-                        addCurrentBookmark()
+                    Menu {
+                        Button {
+                            if let data = try? bookmarks.exportData() {
+                                exportDocument = ArkFileBookmarksDocument(data: data)
+                                isExporting = true
+                            }
+                        } label: {
+                            Label("Export bookmarks", systemImage: "square.and.arrow.up")
+                        }
+
+                        Button {
+                            isImporting = true
+                        } label: {
+                            Label("Import bookmarks", systemImage: "square.and.arrow.down")
+                        }
                     } label: {
-                        Label("Add", systemImage: "plus")
+                        Label("Import or export bookmarks", systemImage: "ellipsis.circle")
                     }
                 }
             }
         }
-        .tint(Color.arkTeal)
+        .tint(Color.arkInteractiveForeground)
         .fileExporter(
             isPresented: $isExporting,
             document: exportDocument,
@@ -1079,45 +1204,45 @@ struct ArkFileBookmarkPanel: View {
                 addCurrentBookmark()
             } label: {
                 Label("Add Bookmark", systemImage: "bookmark.badge.plus")
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, minHeight: 36)
             }
             .buttonStyle(.borderedProminent)
-            .tint(Color.arkTeal)
+            .tint(Color.arkPrimary)
 
             Button {
                 favorites.toggle(currentItem)
             } label: {
                 Label(
-                    favorites.isFavorite(currentItem) ? "Remove from Favorites" : "Favorite this Archive",
+                    favorites.isFavorite(currentItem) ? "Remove from Favorites" : "Add to Favorites",
                     systemImage: favorites.isFavorite(currentItem) ? "star.fill" : "star"
                 )
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity, minHeight: 36)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(favorites.isFavorite(currentItem) ? Color.arkGold : Color.arkTeal)
-            Text(currentItem.name)
-                .font(.caption)
-                .foregroundStyle(Color.arkTaupe)
-                .lineLimit(1)
+            .buttonStyle(.bordered)
+            .tint(Color.arkInteractiveForeground)
+            Text(currentItem.displayName)
+                .font(.subheadline)
+                .foregroundStyle(Color.arkTextPrimary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)
-        .background(Color.arkSurface)
+        .background(Color.arkAppSurface)
     }
 
     private var controls: some View {
         VStack(spacing: 10) {
             HStack {
                 Image(systemName: "magnifyingglass")
-                    .foregroundStyle(Color.arkTaupe)
+                    .foregroundStyle(Color.arkTextMuted)
                 TextField("Search bookmarks", text: $searchText)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
             }
             .padding(10)
-            .background(Color.arkSurface)
+            .background(Color.arkAppSurface)
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-            HStack {
+            if !bookmarks.allTags.isEmpty || !selectedTag.isEmpty {
                 Picker("Tag", selection: $selectedTag) {
                     Text("All tags").tag("")
                     ForEach(bookmarks.allTags, id: \.self) { tag in
@@ -1125,28 +1250,11 @@ struct ArkFileBookmarkPanel: View {
                     }
                 }
                 .pickerStyle(.menu)
-
-                Spacer()
-
-                Button {
-                    if let data = try? bookmarks.exportData() {
-                        exportDocument = ArkFileBookmarksDocument(data: data)
-                        isExporting = true
-                    }
-                } label: {
-                    Label("Export", systemImage: "square.and.arrow.up")
-                }
-
-                Button {
-                    isImporting = true
-                } label: {
-                    Label("Import", systemImage: "square.and.arrow.down")
-                }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             }
-            .font(.caption)
         }
         .padding(12)
-        .background(Color.arkSand)
+        .background(Color.arkAppBackground)
     }
 
     private static let exportDateFormatter: DateFormatter = {
@@ -1162,18 +1270,21 @@ struct ArkFileBookmarkRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top) {
-                Text(bookmark.articleTitle)
-                    .font(.subheadline)
+                Text(ArkFileHomeReadingPresentation.saved(bookmark).title)
+                    .font(.body)
                     .fontWeight(.semibold)
-                    .foregroundStyle(Color.arkInk)
+                    .foregroundStyle(Color.arkTextPrimary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 Image(systemName: bookmark.contentType.systemImage)
-                    .foregroundStyle(Color.arkTeal)
+                    .foregroundStyle(Color.arkInteractiveForeground)
             }
-            Text(bookmark.displaySource)
-                .font(.caption)
-                .foregroundStyle(Color.arkTaupe)
+            if let subtitle = ArkFileHomeReadingPresentation.saved(bookmark).subtitle {
+                Text(subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(Color.arkTextPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if !bookmark.tags.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
@@ -1183,7 +1294,7 @@ struct ArkFileBookmarkRow: View {
                                 .fontWeight(.semibold)
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
-                                .background(Color.arkTeal)
+                                .background(Color.arkPrimary)
                                 .foregroundStyle(.white)
                                 .clipShape(Capsule())
                         }
@@ -1193,7 +1304,7 @@ struct ArkFileBookmarkRow: View {
             if !bookmark.notes.isEmpty {
                 Text(bookmark.notes)
                     .font(.caption)
-                    .foregroundStyle(Color.arkTaupe)
+                    .foregroundStyle(Color.arkTextMuted)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -1225,7 +1336,7 @@ struct ArkFileBookmarkEditor: View {
             Form {
                 Section("Article Title") {
                     Text(title)
-                        .foregroundStyle(Color.arkInk)
+                        .foregroundStyle(Color.arkTextPrimary)
                 }
                 Section("Tags") {
                     TextField("Medical, First Aid, Important", text: $tagsText)
@@ -1253,7 +1364,7 @@ struct ArkFileBookmarkEditor: View {
                 }
             }
         }
-        .tint(Color.arkTeal)
+        .tint(Color.arkInteractiveForeground)
     }
 
     private var parsedTags: [String] {

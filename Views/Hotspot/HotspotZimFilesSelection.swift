@@ -174,10 +174,25 @@ struct HotspotZimFilesSelection: View {
             .padding(.top, 20)
             .padding(.bottom, 42)
         }
-        .background(Color.arkSand.ignoresSafeArea())
+        .background(Color.arkAppBackground.ignoresSafeArea())
+        .safeAreaInset(edge: .bottom) {
+            if hotspot.state.isStarted {
+                AsyncButton {
+                    await hotspot.toggleWith(zimFileIds: allReaderSourceIDs)
+                } label: {
+                    Label("Stop sharing", systemImage: "stop.fill")
+                        .font(.headline).frame(maxWidth: .infinity, minHeight: 48)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color.arkEmergency)
+                .accessibilityIdentifier("arkfile_stop_sharing")
+                .padding(.horizontal, 16).padding(.vertical, 6)
+                .background(.regularMaterial)
+            }
+        }
         .navigationTitle("Local Sharing")
         .navigationBarTitleDisplayMode(.large)
-        .tint(Color.arkTeal)
+        .tint(Color.arkInteractiveForeground)
         .task {
             await contentLibrary.refresh()
             refreshCachedLocalSharingContentSnapshot()
@@ -225,10 +240,9 @@ struct HotspotZimFilesSelection: View {
         .sheet(isPresented: $isShowingPortSettings) {
             LocalSharingPortSettingsSheet()
         }
-        .confirmationDialog(
+        .alert(
             "Start Local Sharing?",
-            isPresented: $isConfirmingStartSharing,
-            titleVisibility: .visible
+            isPresented: $isConfirmingStartSharing
         ) {
             Button("Start Sharing") {
                 Task {
@@ -237,7 +251,7 @@ struct HotspotZimFilesSelection: View {
             }
             Button(LocalString.common_button_cancel, role: .cancel) {}
         } message: {
-            Text("While sharing is active, anyone who can reach a Wi-Fi or Personal Hotspot link shown here can browse \(shareableItemSummary) with no account or access code. ArkFile stops serving when you stop, but other devices may save content they open.")
+            Text("Anyone who can reach your Wi-Fi or hotspot link can read \(shareableItemSummary) without a password. They can keep copies after you stop sharing.")
         }
     }
 
@@ -253,40 +267,27 @@ struct HotspotZimFilesSelection: View {
                         Circle()
                             .stroke(Color.arkGold.opacity(0.75), lineWidth: 1)
                     }
-                    .shadow(color: Color.arkInk.opacity(0.14), radius: 8, y: 3)
+                    .shadow(color: Color.arkTextPrimary.opacity(0.14), radius: 8, y: 3)
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Share ArkFile Nearby")
-                        .font(.title2)
-                        .fontWeight(.bold)
-                        .foregroundStyle(Color.arkInk)
-                    Text("Turn this device into a local offline library for nearby phones, tablets, and laptops.")
+                    Text("Share ArkFile nearby")
+                        .font(.system(.title2, design: .serif, weight: .bold))
+                        .foregroundStyle(Color.arkTextPrimary)
+                    Text("Share your offline titles over Wi-Fi or a personal hotspot. Nearby readers can scan a QR code to connect.")
                         .font(.subheadline)
-                        .foregroundStyle(Color.arkTaupe)
+                        .foregroundStyle(Color.arkTextMuted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
-            ViewThatFits(in: .horizontal) {
-                localSharingPills
-                    .fixedSize(horizontal: true, vertical: false)
-
-                LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: 126), spacing: 8)],
-                    alignment: .leading,
-                    spacing: 8
-                ) {
-                    localSharingPillItems
-                }
-            }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.arkSurface)
+        .background(Color.arkAppSurface)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(Color.arkBorder, lineWidth: 1)
+                .stroke(Color.arkAppBorder, lineWidth: 1)
         }
     }
 
@@ -303,66 +304,72 @@ struct HotspotZimFilesSelection: View {
                 inactiveSharingDetails
             }
 
-            AsyncButton {
-                if hotspot.state.isStarted {
-                    await hotspot.toggleWith(zimFileIds: allReaderSourceIDs)
-                } else {
-                    isConfirmingStartSharing = true
+            sharingTitles
+            if !hotspot.state.isStarted {
+                Button { isConfirmingStartSharing = true } label: {
+                    Label(hotspot.state.isStarting ? "Starting…" : "Start Local Sharing", systemImage: "wifi")
+                        .font(.headline).frame(maxWidth: .infinity, minHeight: 48)
                 }
-            } label: {
-                HStack {
-                    Image(systemName: hotspot.state.isStarted ? "stop.fill" : "wifi")
-                    Text(hotspot.state.isStarted
-                        ? "Stop Local Sharing"
-                        : hotspot.state.isStarting ? "Starting Local Sharing..." : "Start Local Sharing")
-                        .fontWeight(.semibold)
-                }
-                .frame(maxWidth: .infinity)
+                .buttonStyle(.borderedProminent)
+                .tint(Color.arkPrimary)
+                .disabled(hotspot.state.isStarting || localSharingServingPlan == .none)
+                .accessibilityIdentifier("arkfile_start_sharing")
             }
-            .buttonStyle(.borderedProminent)
-            .tint(hotspot.state.isStarted ? Color.arkAmber : Color.arkTeal)
-            .disabled(
-                hotspot.state.isStarting
-                    || (localSharingServingPlan == .none && !hotspot.state.isStarted)
-            )
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.arkSurface)
+        .background(Color.arkAppSurface)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(hotspot.state.isStarted ? Color.arkTeal : Color.arkBorder, lineWidth: hotspot.state.isStarted ? 2 : 1)
+                .stroke(hotspot.state.isStarted ? Color.arkInteractiveForeground : Color.arkAppBorder, lineWidth: hotspot.state.isStarted ? 2 : 1)
         }
+    }
+
+    private var sharingTitles: some View {
+        let snapshot = localSharingContentSnapshot
+        let titles = snapshot.orderedDescriptorKeys.compactMap { snapshot.descriptorsByCanonicalPath[$0]?.item }
+        return DisclosureGroup {
+            ForEach(titles) { item in
+                Text(item.displayName)
+                    .foregroundStyle(Color.arkTextPrimary)
+                    .font(.body).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } label: {
+            Text(hotspot.state.isStarted ? "What’s being shared" : "See what will be shared")
+                .font(.headline).frame(minHeight: 48)
+        }
+        .accessibilityIdentifier("arkfile_eligible_sharing_titles")
     }
 
     private var inactiveSharingDetails: some View {
         VStack(alignment: .leading, spacing: 8) {
             Label("Ready to share", systemImage: "wifi")
                 .font(.headline)
-                .foregroundStyle(Color.arkInk)
-            Text("ArkFile will share every readable, non-retired library item currently on this device, including downloaded content and included samples.")
+                .foregroundStyle(Color.arkTextPrimary)
+            Text("Anyone with the local link can read and save copies of the eligible titles listed below. Only start sharing on a network you trust.")
                 .font(.subheadline)
-                .foregroundStyle(Color.arkTaupe)
+                .foregroundStyle(Color.arkTextMuted)
                 .fixedSize(horizontal: false, vertical: true)
             Text(shareableItemSummary)
-                .font(.caption)
+                .font(.subheadline)
                 .fontWeight(.semibold)
-                .foregroundStyle(Color.arkTeal)
+                .foregroundStyle(Color.arkInteractiveForeground)
         }
     }
 
     private var startingSharingDetails: some View {
         HStack(spacing: 12) {
             ProgressView()
-                .tint(Color.arkTeal)
+                .tint(Color.arkInteractiveForeground)
             VStack(alignment: .leading, spacing: 4) {
                 Text("Starting Local Sharing")
                     .font(.headline)
-                    .foregroundStyle(Color.arkInk)
+                    .foregroundStyle(Color.arkTextPrimary)
                 Text("ArkFile is waiting for the local server to become reachable.")
                     .font(.subheadline)
-                    .foregroundStyle(Color.arkTaupe)
+                    .foregroundStyle(Color.arkTextMuted)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -375,7 +382,7 @@ struct HotspotZimFilesSelection: View {
                 .foregroundStyle(Color.arkAmber)
             Text(description)
                 .font(.subheadline)
-                .foregroundStyle(Color.arkTaupe)
+                .foregroundStyle(Color.arkTextMuted)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -384,15 +391,15 @@ struct HotspotZimFilesSelection: View {
         VStack(alignment: .leading, spacing: 14) {
             Label("Local Sharing is active", systemImage: "checkmark.seal.fill")
                 .font(.headline)
-                .foregroundStyle(Color.arkTeal)
+                .foregroundStyle(Color.arkInteractiveForeground)
             Text("Keep ArkFile open and this device awake while others are reading.")
                 .font(.subheadline)
-                .foregroundStyle(Color.arkTaupe)
+                .foregroundStyle(Color.arkTextMuted)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("Open to everyone on this local network. The QR code and address make the library easier to find; they are not access codes.")
-                .font(.caption)
+            Text("Open to everyone on this local network. Anyone with the QR code or address can browse these titles.")
+                .font(.subheadline)
                 .fontWeight(.semibold)
-                .foregroundStyle(Color.arkInk)
+                .foregroundStyle(Color.arkTextPrimary)
                 .fixedSize(horizontal: false, vertical: true)
 
             let links = hotspot.sharingLinks
@@ -402,8 +409,8 @@ struct HotspotZimFilesSelection: View {
                     .fontWeight(.semibold)
                     .foregroundStyle(Color.arkAmber)
                 Text("Connect this device and the other devices to the same Wi-Fi network, then stop and restart Local Sharing.")
-                    .font(.caption)
-                    .foregroundStyle(Color.arkTaupe)
+                    .font(.subheadline)
+                    .foregroundStyle(Color.arkTextMuted)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 ForEach(links) { link in
@@ -436,7 +443,7 @@ struct HotspotZimFilesSelection: View {
                 Label(label, systemImage: systemImage ?? "wifi")
                     .font(.subheadline)
                     .fontWeight(.semibold)
-                    .foregroundStyle(Color.arkTeal)
+                    .foregroundStyle(Color.arkInteractiveForeground)
             }
             Group {
                 if let qrCodeImage {
@@ -453,7 +460,7 @@ struct HotspotZimFilesSelection: View {
             Text(url.absoluteString)
                 .font(.callout)
                 .fontWeight(.semibold)
-                .foregroundStyle(Color.arkInk)
+                .foregroundStyle(Color.arkTextPrimary)
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
 
@@ -464,7 +471,7 @@ struct HotspotZimFilesSelection: View {
                 DynamicCopyButton(action: { CopyPaste.copyToPasteBoard(url: url) })
             }
             .buttonStyle(.borderless)
-            .foregroundStyle(Color.arkTeal)
+            .foregroundStyle(Color.arkInteractiveForeground)
         }
         .frame(maxWidth: .infinity)
         .padding(.top, 4)
@@ -486,8 +493,8 @@ struct HotspotZimFilesSelection: View {
                     ? "Have others join this device's Personal Hotspot network, then use the QR code or address above. Reading shared content does not use the internet."
                     : "Connect everyone to the same Wi-Fi network or another device's hotspot. A Wi-Fi-only iPad can join a hotspot but cannot create one. If this device and your cellular plan support Personal Hotspot, you can turn it on in Settings instead. Restart Local Sharing after connecting."
             )
-            .font(.caption)
-            .foregroundStyle(Color.arkTaupe)
+            .font(.subheadline)
+            .foregroundStyle(Color.arkTextMuted)
             .fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)
@@ -504,7 +511,7 @@ struct HotspotZimFilesSelection: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("How it works")
                 .font(.headline)
-                .foregroundStyle(Color.arkInk)
+                .foregroundStyle(Color.arkTextPrimary)
             LocalSharingGuideRow(
                 number: "1",
                 title: "Share this device's library",
@@ -525,17 +532,17 @@ struct HotspotZimFilesSelection: View {
                 "Local Sharing is meant for another nearby device. Opening the address on this same device can stop sharing because ArkFile moves to the background.",
                 systemImage: "info.circle"
             )
-            .font(.caption)
-            .foregroundStyle(Color.arkTaupe)
+            .font(.subheadline)
+            .foregroundStyle(Color.arkTextMuted)
             .fixedSize(horizontal: false, vertical: true)
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.arkSurface)
+        .background(Color.arkAppSurface)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(Color.arkBorder, lineWidth: 1)
+                .stroke(Color.arkAppBorder, lineWidth: 1)
         }
     }
 
@@ -553,19 +560,6 @@ struct HotspotZimFilesSelection: View {
         hotspot.state.isStarted
             || hotspot.state.isStarting
             || localSharingServingPlan != .none
-    }
-
-    private var localSharingPills: some View {
-        HStack(alignment: .top, spacing: 8) {
-            localSharingPillItems
-        }
-    }
-
-    @ViewBuilder
-    private var localSharingPillItems: some View {
-        LocalSharingPill(systemImage: "wifi", text: "Wi-Fi or Hotspot")
-        LocalSharingPill(systemImage: "qrcode", text: "QR discovery")
-        LocalSharingPill(systemImage: "books.vertical", text: shareableItemSummary)
     }
 
     private var shareableItemSummary: String {
@@ -733,23 +727,6 @@ struct HotspotZimFilesSelection: View {
 }
 
 #if os(iOS)
-private struct LocalSharingPill: View {
-    let systemImage: String
-    let text: String
-
-    var body: some View {
-        Label(text, systemImage: systemImage)
-            .font(.caption)
-            .fontWeight(.semibold)
-            .foregroundStyle(Color.arkTeal)
-            .lineLimit(1)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 6)
-            .background(Color.arkTeal.opacity(0.10))
-            .clipShape(Capsule())
-    }
-}
-
 private struct LocalSharingGuideRow: View {
     let number: String
     let title: String
@@ -758,20 +735,20 @@ private struct LocalSharingGuideRow: View {
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
             Text(number)
-                .font(.caption)
+                .font(.subheadline)
                 .fontWeight(.bold)
-                .foregroundStyle(Color.arkSurface)
+                .foregroundStyle(Color.arkAppSurface)
                 .frame(width: 24, height: 24)
-                .background(Color.arkTeal)
+                .background(Color.arkInteractiveForeground)
                 .clipShape(Circle())
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
                     .font(.subheadline)
                     .fontWeight(.semibold)
-                    .foregroundStyle(Color.arkInk)
+                    .foregroundStyle(Color.arkTextPrimary)
                 Text(copy)
-                    .font(.caption)
-                    .foregroundStyle(Color.arkTaupe)
+                    .font(.subheadline)
+                    .foregroundStyle(Color.arkTextMuted)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -787,7 +764,7 @@ private struct LocalSharingPortSettingsSheet: View {
                 Section("Local Sharing") {
                     PortInput(focusOnPortInput: true)
                     Text(Hotspot.validPortRangeMessage())
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
             }
@@ -802,7 +779,7 @@ private struct LocalSharingPortSettingsSheet: View {
                 }
             }
         }
-        .tint(Color.arkTeal)
+        .tint(Color.arkInteractiveForeground)
     }
 }
 #endif

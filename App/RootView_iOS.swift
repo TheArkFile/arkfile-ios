@@ -25,6 +25,7 @@ struct RootViewiOS: View {
 
     var body: some View {
         SplitViewForiPad(adaptiveNavigation: adaptiveNavigation)
+            .environment(\.arkFileLibraryScene, adaptiveNavigation.libraryScene)
             .onReceive(adaptiveDestinationNotifications) { notification in
                 guard let intent = ArkFileAdaptiveNotificationRoutePolicy.intent(
                     for: notification,

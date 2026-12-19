@@ -5,6 +5,7 @@ import SwiftUI
 
 struct ArkFileTitleDetailView: View {
     let item: ArkFileLibraryContentItem
+    let title: String
     let presentation: ArkFileLockedContentPresentation
     let transferStatus: String?
     let actionTitle: String
@@ -14,7 +15,9 @@ struct ArkFileTitleDetailView: View {
     var publicNotice: ArkFileContentPublicNotice? = nil
     let primaryAction: () -> Void
     let restoreAction: () -> Void
-    var removeAction: (() -> Void)?
+    let updateBytes: Int64?
+    let reviewUpdate: () -> Void
+    let repairAction: (() -> Void)?
 
     private var formattedSize: String {
         ByteCountFormatter.string(fromByteCount: item.sizeBytes, countStyle: .file)
@@ -25,11 +28,15 @@ struct ArkFileTitleDetailView: View {
             VStack(alignment: .leading, spacing: 24) {
                 VStack(alignment: .leading, spacing: 12) {
                     Image(systemName: item.type.systemImage)
-                        .font(.largeTitle)
-                        .foregroundStyle(Color.arkInteractiveForeground)
+                        .font(.title2)
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                        .foregroundStyle(Color.arkFoam)
+                        .frame(width: 48, height: 48)
+                        .background(Color.arkHorizon, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .accessibilityHidden(true)
-                    Text(item.displayName)
-                        .font(.title2.bold())
+                    Text(title)
+                        .font(.system(.title, design: .serif, weight: .bold))
+                        .accessibilityAddTraits(.isHeader)
                         .foregroundStyle(Color.arkTextPrimary)
                         .fixedSize(horizontal: false, vertical: true)
                     Label(presentation.statusTitle, systemImage: presentation.statusSystemImage)
@@ -39,15 +46,17 @@ struct ArkFileTitleDetailView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 10) {
-                    if let summary = item.summary, !summary.isEmpty {
-                        Text(summary)
+                    if let summary = ArkFileLibraryDiscovery.titleSummary(
+                        item.summary, path: item.relativePath, type: item.type
+                    ) {
+                        Text(summary).font(.body)
                             .foregroundStyle(Color.arkTextPrimary)
                     } else {
-                        Text("A title in \(item.sampleOriginalSubcategory ?? item.subcategory).")
-                            .foregroundStyle(Color.arkTextMuted)
+                        LabeledContent("Topic", value: item.sampleOriginalSubcategory ?? item.subcategory)
                     }
                     LabeledContent("Format", value: item.type.displayLabel)
                     LabeledContent(item.isInstalled ? "On this device" : "Download size", value: formattedSize)
+                        .monospacedDigit()
                     if let variant = item.variantLabel, !variant.isEmpty {
                         LabeledContent("Edition", value: variant)
                     }
@@ -103,9 +112,19 @@ struct ArkFileTitleDetailView: View {
                             .frame(minHeight: 44)
                     }
                 }
-                if let removeAction {
-                    Button("Remove Download", role: .destructive, action: removeAction)
-                        .frame(minHeight: 44)
+                if let updateBytes {
+                    Button(action: reviewUpdate) {
+                        Label("Review update · \(ByteCountFormatter.string(fromByteCount: updateBytes, countStyle: .file))",
+                              systemImage: "arrow.triangle.2.circlepath").frame(minHeight: 48)
+                    }
+                }
+                if let repairAction {
+                    DisclosureGroup("Trouble opening this title?") {
+                        Text("If your copy won’t open, review the replacement and how much space it needs. You can cancel before anything downloads.")
+                            .font(.body).foregroundStyle(Color.arkTextPrimary)
+                        Button("Repair download", action: repairAction).frame(minHeight: 48)
+                    }
+                    .frame(minHeight: 48)
                 }
             }
             .padding(24)
@@ -114,8 +133,7 @@ struct ArkFileTitleDetailView: View {
         }
         .background(Color.arkAppBackground.ignoresSafeArea())
         .tint(Color.arkInteractiveForeground)
-        .navigationTitle("About this title")
-        .navigationBarTitleDisplayMode(.inline)
+        .arkHorizonTitle("About this title")
         .accessibilityIdentifier("arkfile_title_detail")
     }
 }
